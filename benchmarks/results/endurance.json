@@ -1,0 +1,320 @@
+{
+  "recorded_at": "2026-12-02T18:19:08.135053+00:00",
+  "duration_seconds": 300,
+  "summary": {
+    "request_count": 22401,
+    "failure_count": 2,
+    "rps": 74.79,
+    "mean_ms": 23.2,
+    "p50_ms": 7.0,
+    "p95_ms": 41.0,
+    "p99_ms": 410.0
+  },
+  "outcomes": {
+    "accepted": 22417,
+    "unexpected_error": 2
+  },
+  "status_codes": {
+    "200": 15800,
+    "201": 6617,
+    "503": 1,
+    "502": 1
+  },
+  "periodic_samples": [
+    {
+      "elapsed_s": 0.0,
+      "outstanding": 0,
+      "completed": 4034,
+      "failed": 0,
+      "live_apis": 2,
+      "live_workers": 2,
+      "p95_ms": 399.15,
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-worker-2",
+          "cpu": "5.65%",
+          "mem_usage": "48.07MiB / 3.826GiB",
+          "mem_pct": "1.23%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "14.84%",
+          "mem_usage": "64.71MiB / 3.826GiB",
+          "mem_pct": "1.65%"
+        },
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "27.36%",
+          "mem_usage": "74.18MiB / 3.826GiB",
+          "mem_pct": "1.89%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "2.35%",
+          "mem_usage": "48.39MiB / 3.826GiB",
+          "mem_pct": "1.23%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "1.41%",
+          "mem_usage": "47.44MiB / 3.826GiB",
+          "mem_pct": "1.21%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "1.22%",
+          "mem_usage": "7.445MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "9.97%",
+          "mem_usage": "77.07MiB / 3.826GiB",
+          "mem_pct": "1.97%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "2.86%",
+          "mem_usage": "6.598MiB / 3.826GiB",
+          "mem_pct": "0.17%"
+        }
+      ]
+    },
+    {
+      "elapsed_s": 62.3,
+      "outstanding": 2,
+      "completed": 5396,
+      "failed": 0,
+      "live_apis": 2,
+      "live_workers": 2,
+      "p95_ms": 393.65,
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-worker-2",
+          "cpu": "19.77%",
+          "mem_usage": "49.16MiB / 3.826GiB",
+          "mem_pct": "1.25%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "90.18%",
+          "mem_usage": "78.34MiB / 3.826GiB",
+          "mem_pct": "2.00%"
+        },
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "19.58%",
+          "mem_usage": "65.72MiB / 3.826GiB",
+          "mem_pct": "1.68%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "20.58%",
+          "mem_usage": "49.33MiB / 3.826GiB",
+          "mem_pct": "1.26%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "1.50%",
+          "mem_usage": "47.51MiB / 3.826GiB",
+          "mem_pct": "1.21%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "5.23%",
+          "mem_usage": "8.09MiB / 3.826GiB",
+          "mem_pct": "0.21%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "25.73%",
+          "mem_usage": "94.04MiB / 3.826GiB",
+          "mem_pct": "2.40%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "9.59%",
+          "mem_usage": "7.152MiB / 3.826GiB",
+          "mem_pct": "0.18%"
+        }
+      ]
+    },
+    {
+      "elapsed_s": 125.0,
+      "outstanding": 1,
+      "completed": 6731,
+      "failed": 0,
+      "live_apis": 2,
+      "live_workers": 2,
+      "p95_ms": 388.63,
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-worker-2",
+          "cpu": "8.89%",
+          "mem_usage": "50.24MiB / 3.826GiB",
+          "mem_pct": "1.28%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "79.99%",
+          "mem_usage": "66.09MiB / 3.826GiB",
+          "mem_pct": "1.69%"
+        },
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "6.98%",
+          "mem_usage": "65.88MiB / 3.826GiB",
+          "mem_pct": "1.68%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "8.54%",
+          "mem_usage": "50.21MiB / 3.826GiB",
+          "mem_pct": "1.28%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "10.16%",
+          "mem_usage": "47.54MiB / 3.826GiB",
+          "mem_pct": "1.21%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "4.75%",
+          "mem_usage": "7.617MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "78.34%",
+          "mem_usage": "94.79MiB / 3.826GiB",
+          "mem_pct": "2.42%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "27.49%",
+          "mem_usage": "8.621MiB / 3.826GiB",
+          "mem_pct": "0.22%"
+        }
+      ]
+    },
+    {
+      "elapsed_s": 188.7,
+      "outstanding": 0,
+      "completed": 8084,
+      "failed": 0,
+      "live_apis": 2,
+      "live_workers": 2,
+      "p95_ms": 383.6,
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-worker-2",
+          "cpu": "8.50%",
+          "mem_usage": "50.38MiB / 3.826GiB",
+          "mem_pct": "1.29%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "52.53%",
+          "mem_usage": "66.14MiB / 3.826GiB",
+          "mem_pct": "1.69%"
+        },
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "50.20%",
+          "mem_usage": "65.94MiB / 3.826GiB",
+          "mem_pct": "1.68%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "9.76%",
+          "mem_usage": "50.85MiB / 3.826GiB",
+          "mem_pct": "1.30%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "1.06%",
+          "mem_usage": "47.55MiB / 3.826GiB",
+          "mem_pct": "1.21%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "2.13%",
+          "mem_usage": "7.473MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "13.31%",
+          "mem_usage": "95.79MiB / 3.826GiB",
+          "mem_pct": "2.44%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "5.23%",
+          "mem_usage": "7.312MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        }
+      ]
+    },
+    {
+      "elapsed_s": 251.2,
+      "outstanding": 0,
+      "completed": 9559,
+      "failed": 0,
+      "live_apis": 2,
+      "live_workers": 2,
+      "p95_ms": 377.05,
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-worker-2",
+          "cpu": "8.34%",
+          "mem_usage": "50.4MiB / 3.826GiB",
+          "mem_pct": "1.29%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "43.20%",
+          "mem_usage": "66.41MiB / 3.826GiB",
+          "mem_pct": "1.69%"
+        },
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "16.55%",
+          "mem_usage": "65.93MiB / 3.826GiB",
+          "mem_pct": "1.68%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "6.65%",
+          "mem_usage": "50.61MiB / 3.826GiB",
+          "mem_pct": "1.29%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "0.61%",
+          "mem_usage": "47.59MiB / 3.826GiB",
+          "mem_pct": "1.21%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "1.80%",
+          "mem_usage": "7.484MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "10.75%",
+          "mem_usage": "96.49MiB / 3.826GiB",
+          "mem_pct": "2.46%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "5.40%",
+          "mem_usage": "7.152MiB / 3.826GiB",
+          "mem_pct": "0.18%"
+        }
+      ]
+    }
+  ]
+}

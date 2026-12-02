@@ -1,0 +1,575 @@
+{
+  "recorded_at": "2026-12-02T18:02:19.861879+00:00",
+  "results": [
+    {
+      "tag": "api1_read_u20",
+      "workload": "read_job",
+      "users": 20,
+      "run_time_s": 20,
+      "request_count": 3285,
+      "failure_count": 0,
+      "rps": 173.34,
+      "mean_ms": 64.6,
+      "p50_ms": 7.0,
+      "p95_ms": 300.0,
+      "p99_ms": 450.0,
+      "accepted_requests": 3456,
+      "accepted_rps": 172.8,
+      "rate_limited_429": 0,
+      "queue_full_503": 0,
+      "unexpected_errors": 0,
+      "status_codes": {
+        "200": 3456
+      },
+      "instance_counts": {
+        "66d3f976bfdf-1": 3456
+      },
+      "api_replicas": 1
+    },
+    {
+      "tag": "api1_read_u60_summary",
+      "api_replicas": 1,
+      "workload": "read_job",
+      "users": 60,
+      "repetitions": 3,
+      "median_accepted_rps": 360.1,
+      "min_accepted_rps": 326.05,
+      "max_accepted_rps": 405.3,
+      "median_p95_ms": 250.0,
+      "runs": [
+        {
+          "tag": "api1_read_u60_r1",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 7805,
+          "failure_count": 0,
+          "rps": 409.72,
+          "mean_ms": 91.74,
+          "p50_ms": 74.0,
+          "p95_ms": 220.0,
+          "p99_ms": 330.0,
+          "accepted_requests": 8106,
+          "accepted_rps": 405.3,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 0,
+          "status_codes": {
+            "200": 8106
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 8106
+          },
+          "api_replicas": 1
+        },
+        {
+          "tag": "api1_read_u60_r2",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 7036,
+          "failure_count": 0,
+          "rps": 370.16,
+          "mean_ms": 106.49,
+          "p50_ms": 83.0,
+          "p95_ms": 250.0,
+          "p99_ms": 390.0,
+          "accepted_requests": 7202,
+          "accepted_rps": 360.1,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 0,
+          "status_codes": {
+            "200": 7202
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 7202
+          },
+          "api_replicas": 1
+        },
+        {
+          "tag": "api1_read_u60_r3",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 6167,
+          "failure_count": 0,
+          "rps": 324.08,
+          "mean_ms": 129.47,
+          "p50_ms": 100.0,
+          "p95_ms": 290.0,
+          "p99_ms": 490.0,
+          "accepted_requests": 6521,
+          "accepted_rps": 326.05,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 0,
+          "status_codes": {
+            "200": 6521
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 6521
+          },
+          "api_replicas": 1
+        }
+      ],
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "13.05%",
+          "mem_usage": "67.64MiB / 3.826GiB",
+          "mem_pct": "1.73%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "1.19%",
+          "mem_usage": "48.21MiB / 3.826GiB",
+          "mem_pct": "1.23%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "0.34%",
+          "mem_usage": "48.36MiB / 3.826GiB",
+          "mem_pct": "1.23%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "0.00%",
+          "mem_usage": "7.383MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "2.48%",
+          "mem_usage": "64.95MiB / 3.826GiB",
+          "mem_pct": "1.66%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "3.25%",
+          "mem_usage": "5.816MiB / 3.826GiB",
+          "mem_pct": "0.15%"
+        }
+      ]
+    },
+    {
+      "tag": "api1_mixed_u30",
+      "workload": "mixed",
+      "users": 30,
+      "run_time_s": 20,
+      "request_count": 2810,
+      "failure_count": 0,
+      "rps": 147.7,
+      "mean_ms": 146.78,
+      "p50_ms": 140.0,
+      "p95_ms": 340.0,
+      "p99_ms": 440.0,
+      "accepted_requests": 2922,
+      "accepted_rps": 146.1,
+      "rate_limited_429": 0,
+      "queue_full_503": 0,
+      "unexpected_errors": 0,
+      "status_codes": {
+        "200": 2052,
+        "201": 870
+      },
+      "instance_counts": {
+        "66d3f976bfdf-1": 2922
+      },
+      "api_replicas": 1
+    },
+    {
+      "tag": "api2_read_u20",
+      "workload": "read_job",
+      "users": 20,
+      "run_time_s": 20,
+      "request_count": 6100,
+      "failure_count": 0,
+      "rps": 320.64,
+      "mean_ms": 11.72,
+      "p50_ms": 5.0,
+      "p95_ms": 22.0,
+      "p99_ms": 200.0,
+      "accepted_requests": 6264,
+      "accepted_rps": 313.2,
+      "rate_limited_429": 0,
+      "queue_full_503": 0,
+      "unexpected_errors": 0,
+      "status_codes": {
+        "200": 6264
+      },
+      "instance_counts": {
+        "8eab9c809904-1": 3132,
+        "66d3f976bfdf-1": 3132
+      },
+      "api_replicas": 2
+    },
+    {
+      "tag": "api2_read_u60_summary",
+      "api_replicas": 2,
+      "workload": "read_job",
+      "users": 60,
+      "repetitions": 3,
+      "median_accepted_rps": 287.4,
+      "min_accepted_rps": 194.4,
+      "max_accepted_rps": 321.6,
+      "median_p95_ms": 450.0,
+      "runs": [
+        {
+          "tag": "api2_read_u60_r1",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 5701,
+          "failure_count": 0,
+          "rps": 299.35,
+          "mean_ms": 140.27,
+          "p50_ms": 72.0,
+          "p95_ms": 450.0,
+          "p99_ms": 540.0,
+          "accepted_requests": 5748,
+          "accepted_rps": 287.4,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 0,
+          "status_codes": {
+            "200": 5748
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 2849,
+            "8eab9c809904-1": 2899
+          },
+          "api_replicas": 2
+        },
+        {
+          "tag": "api2_read_u60_r2",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 3780,
+          "failure_count": 0,
+          "rps": 198.19,
+          "mean_ms": 238.41,
+          "p50_ms": 140.0,
+          "p95_ms": 860.0,
+          "p99_ms": 1200.0,
+          "accepted_requests": 3888,
+          "accepted_rps": 194.4,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 0,
+          "status_codes": {
+            "200": 3888
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 1947,
+            "8eab9c809904-1": 1941
+          },
+          "api_replicas": 2
+        },
+        {
+          "tag": "api2_read_u60_r3",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 6061,
+          "failure_count": 1,
+          "rps": 318.35,
+          "mean_ms": 132.35,
+          "p50_ms": 65.0,
+          "p95_ms": 430.0,
+          "p99_ms": 590.0,
+          "accepted_requests": 6432,
+          "accepted_rps": 321.6,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 1,
+          "status_codes": {
+            "200": 6432,
+            "502": 1
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 2665,
+            "8eab9c809904-1": 3767
+          },
+          "api_replicas": 2
+        }
+      ],
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "28.20%",
+          "mem_usage": "67.55MiB / 3.826GiB",
+          "mem_pct": "1.72%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "0.63%",
+          "mem_usage": "67.69MiB / 3.826GiB",
+          "mem_pct": "1.73%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "0.81%",
+          "mem_usage": "48.32MiB / 3.826GiB",
+          "mem_pct": "1.23%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "0.27%",
+          "mem_usage": "49.91MiB / 3.826GiB",
+          "mem_pct": "1.27%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "0.24%",
+          "mem_usage": "7.602MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "0.06%",
+          "mem_usage": "80.06MiB / 3.826GiB",
+          "mem_pct": "2.04%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "1.13%",
+          "mem_usage": "6.457MiB / 3.826GiB",
+          "mem_pct": "0.16%"
+        }
+      ]
+    },
+    {
+      "tag": "api2_mixed_u30",
+      "workload": "mixed",
+      "users": 30,
+      "run_time_s": 20,
+      "request_count": 2286,
+      "failure_count": 0,
+      "rps": 120.02,
+      "mean_ms": 190.12,
+      "p50_ms": 87.0,
+      "p95_ms": 650.0,
+      "p99_ms": 1500.0,
+      "accepted_requests": 2377,
+      "accepted_rps": 118.85,
+      "rate_limited_429": 0,
+      "queue_full_503": 0,
+      "unexpected_errors": 0,
+      "status_codes": {
+        "200": 1687,
+        "201": 690
+      },
+      "instance_counts": {
+        "8eab9c809904-1": 1513,
+        "66d3f976bfdf-1": 864
+      },
+      "api_replicas": 2
+    },
+    {
+      "tag": "api3_read_u20",
+      "workload": "read_job",
+      "users": 20,
+      "run_time_s": 20,
+      "request_count": 5630,
+      "failure_count": 0,
+      "rps": 295.83,
+      "mean_ms": 16.88,
+      "p50_ms": 7.0,
+      "p95_ms": 49.0,
+      "p99_ms": 200.0,
+      "accepted_requests": 5884,
+      "accepted_rps": 294.2,
+      "rate_limited_429": 0,
+      "queue_full_503": 0,
+      "unexpected_errors": 0,
+      "status_codes": {
+        "200": 5884
+      },
+      "instance_counts": {
+        "8eab9c809904-1": 1961,
+        "5f0614e02c1d-1": 1962,
+        "66d3f976bfdf-1": 1961
+      },
+      "api_replicas": 3
+    },
+    {
+      "tag": "api3_read_u60_summary",
+      "api_replicas": 3,
+      "workload": "read_job",
+      "users": 60,
+      "repetitions": 3,
+      "median_accepted_rps": 213.8,
+      "min_accepted_rps": 205.25,
+      "max_accepted_rps": 227.1,
+      "median_p95_ms": 780.0,
+      "runs": [
+        {
+          "tag": "api3_read_u60_r1",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 4043,
+          "failure_count": 0,
+          "rps": 212.27,
+          "mean_ms": 215.51,
+          "p50_ms": 49.0,
+          "p95_ms": 910.0,
+          "p99_ms": 1400.0,
+          "accepted_requests": 4105,
+          "accepted_rps": 205.25,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 1,
+          "status_codes": {
+            "200": 4105,
+            "502": 1
+          },
+          "instance_counts": {
+            "5f0614e02c1d-1": 1364,
+            "66d3f976bfdf-1": 1367,
+            "8eab9c809904-1": 1374
+          },
+          "api_replicas": 3
+        },
+        {
+          "tag": "api3_read_u60_r2",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 4437,
+          "failure_count": 1,
+          "rps": 233.45,
+          "mean_ms": 197.79,
+          "p50_ms": 110.0,
+          "p95_ms": 630.0,
+          "p99_ms": 1300.0,
+          "accepted_requests": 4542,
+          "accepted_rps": 227.1,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 1,
+          "status_codes": {
+            "200": 4542,
+            "502": 1
+          },
+          "instance_counts": {
+            "5f0614e02c1d-1": 3114,
+            "8eab9c809904-1": 688,
+            "66d3f976bfdf-1": 740
+          },
+          "api_replicas": 3
+        },
+        {
+          "tag": "api3_read_u60_r3",
+          "workload": "read_job",
+          "users": 60,
+          "run_time_s": 20,
+          "request_count": 3926,
+          "failure_count": 13,
+          "rps": 205.7,
+          "mean_ms": 230.46,
+          "p50_ms": 85.0,
+          "p95_ms": 780.0,
+          "p99_ms": 2900.0,
+          "accepted_requests": 4276,
+          "accepted_rps": 213.8,
+          "rate_limited_429": 0,
+          "queue_full_503": 0,
+          "unexpected_errors": 13,
+          "status_codes": {
+            "200": 4276,
+            "502": 12,
+            "503": 1
+          },
+          "instance_counts": {
+            "66d3f976bfdf-1": 650,
+            "8eab9c809904-1": 693,
+            "5f0614e02c1d-1": 2934
+          },
+          "api_replicas": 3
+        }
+      ],
+      "docker_stats": [
+        {
+          "container": "taskflow_bench-api-3",
+          "cpu": "0.49%",
+          "mem_usage": "67.62MiB / 3.826GiB",
+          "mem_pct": "1.73%"
+        },
+        {
+          "container": "taskflow_bench-api-2",
+          "cpu": "0.22%",
+          "mem_usage": "67.44MiB / 3.826GiB",
+          "mem_pct": "1.72%"
+        },
+        {
+          "container": "taskflow_bench-api-1",
+          "cpu": "0.50%",
+          "mem_usage": "68.54MiB / 3.826GiB",
+          "mem_pct": "1.75%"
+        },
+        {
+          "container": "taskflow_bench-scheduler-1",
+          "cpu": "1.02%",
+          "mem_usage": "48.36MiB / 3.826GiB",
+          "mem_pct": "1.23%"
+        },
+        {
+          "container": "taskflow_bench-worker-1",
+          "cpu": "0.00%",
+          "mem_usage": "50.45MiB / 3.826GiB",
+          "mem_pct": "1.29%"
+        },
+        {
+          "container": "taskflow_bench-nginx-1",
+          "cpu": "0.00%",
+          "mem_usage": "7.57MiB / 3.826GiB",
+          "mem_pct": "0.19%"
+        },
+        {
+          "container": "taskflow_bench-db-1",
+          "cpu": "2.16%",
+          "mem_usage": "94.87MiB / 3.826GiB",
+          "mem_pct": "2.42%"
+        },
+        {
+          "container": "taskflow_bench-redis-1",
+          "cpu": "4.50%",
+          "mem_usage": "6.691MiB / 3.826GiB",
+          "mem_pct": "0.17%"
+        }
+      ]
+    },
+    {
+      "tag": "api3_mixed_u30",
+      "workload": "mixed",
+      "users": 30,
+      "run_time_s": 20,
+      "request_count": 2677,
+      "failure_count": 1,
+      "rps": 140.6,
+      "mean_ms": 153.0,
+      "p50_ms": 28.0,
+      "p95_ms": 590.0,
+      "p99_ms": 1000.0,
+      "accepted_requests": 2764,
+      "accepted_rps": 138.2,
+      "rate_limited_429": 0,
+      "queue_full_503": 0,
+      "unexpected_errors": 1,
+      "status_codes": {
+        "200": 1925,
+        "201": 839,
+        "502": 1
+      },
+      "instance_counts": {
+        "66d3f976bfdf-1": 801,
+        "5f0614e02c1d-1": 999,
+        "8eab9c809904-1": 964
+      },
+      "api_replicas": 3
+    }
+  ]
+}

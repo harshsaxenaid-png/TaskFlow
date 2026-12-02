@@ -1,158 +1,157 @@
-# TaskFlow
+# TaskFlow — Distributed Task Processing Engine & Advanced API Rate Limiter
 
-TaskFlow is a distributed task processing engine with advanced API rate limiting. Phases 1–5 deliver the FastAPI backend, PostgreSQL persistence, Redis Streams delivery, concurrent/distributed workers, priority and delayed scheduling, and full Phase 5 fault tolerance (execution leases, fencing, retries with Full Jitter, cooperative timeouts, idempotent DLQ, `XAUTOCLAIM` crash recovery, PostgreSQL–Redis reconciliation, and API idempotency).
+TaskFlow is a distributed background task processing engine and API rate-limiting platform built with FastAPI, PostgreSQL, Redis Streams, Redis Sorted Sets, AsyncIO workers, Nginx, and Streamlit. It reliably schedules and executes asynchronous jobs across horizontally scalable workers with automatic crash recovery, priority and delayed scheduling, transactional admission control, and atomic distributed rate limiting.
 
-## Architecture
+## A. Project Overview
 
-```text
-Client (Idempotency-Key) → FastAPI → PostgreSQL (pending + SHA-256 fingerprint)
-                                            │
-                                            ▼
-                         Redis Sorted Sets (ready / delayed)
-                                            │
-                                  Scheduler + Reconciler (Lua)
-                                            │
-                               Redis Streams (taskflow:jobs)
-                                            │
-                   Concurrent Workers (XREADGROUP + XAUTOCLAIM + Leases)
-                                            │
-                       PostgreSQL (completed / failed) + DLQ (taskflow:jobs:dlq)
+Modern backend systems need to decouple slow or failure-prone work from synchronous HTTP request paths while protecting API and database tiers from traffic bursts, duplicate retries, and worker crashes. TaskFlow solves this by separating:
+
+1. **Ingress & Quota Protection**: Nginx Round Robin load balancing across stateless FastAPI replicas backed by atomic Redis Lua Token Bucket and Exact Sliding Window Log rate limiters.
+2. **Durable Admission & Idempotency**: PostgreSQL persistence with atomic `Idempotency-Key` deduplication and transactional `MAX_OUTSTANDING_JOBS` admission control.
+3. **Priority & Delayed Scheduling**: Redis Sorted Sets and atomic Lua promotion/dispatch into bounded Redis Streams consumer groups.
+4. **Fault-Tolerant Execution**: Concurrent AsyncIO workers with renewable PostgreSQL leases, monotonic fencing tokens, delivery generations, Full Jitter retries, cooperative timeouts, `XAUTOCLAIM` crash recovery, PostgreSQL–Redis reconciliation, and an idempotent Dead Letter Queue.
+
+## B. Engineering Highlights
+
+- **Distributed Task Execution**: Redis Streams consumer groups (`XREADGROUP`) with AsyncIO semaphore-bounded worker concurrency and independent horizontal worker scaling.
+- **Priority & Delayed Scheduling**: Priority-ordered Ready Sorted Set (with FIFO tie-breaking) and timestamp-ordered Delayed Sorted Set promoted atomically via Redis Lua (`TIME`) with bounded stream backlog gating.
+- **Fault Tolerance & Execution Safety**: Renewable PostgreSQL leases, monotonic fencing tokens, delivery generations, capped exponential backoff with Full Jitter, cooperative `asyncio.timeout()`, `XAUTOCLAIM` abandoned-message recovery, periodic PostgreSQL–Redis reconciliation, and idempotent DLQ publication.
+- **API Idempotency & Admission Control**: Canonical SHA-256 request fingerprinting with PostgreSQL unique `Idempotency-Key` enforcement (`200` replay, `409` conflict) and singleton `SELECT ... FOR UPDATE` queue capacity enforcement (`503 queue_full`).
+- **Distributed Rate Limiting & Load Balancing**: Atomic Redis Lua Token Bucket (`O(1)`) and Exact Sliding Window Log (`O(log N + M)`) across Nginx-balanced FastAPI replicas (`resolver 127.0.0.11 valid=5s`), failing closed (`503`) on Redis unavailability.
+- **Monitoring Console**: Five-section Streamlit infrastructure dashboard (`http://localhost:8501`) consuming `/api/v1/metrics` and `/api/v1/jobs` over HTTP with heartbeat-based service liveness and shared application latency histograms.
+
+## C. Architecture Diagram
+
+```mermaid
+flowchart LR
+    C[Clients / Dashboard] --> N[Nginx :8000<br/>Round Robin + Dynamic DNS]
+    N --> A[FastAPI Replicas<br/>Rate Limit + Latency + Idempotency]
+    A -->|Atomic Lua| RL[(Redis<br/>Rate Limiter State)]
+    A -->|FOR UPDATE + Persist| PG[(PostgreSQL<br/>Jobs, Leases, Admission Lock)]
+    A -->|Lua Enqueue| Z[(Redis Sorted Sets<br/>Ready & Delayed)]
+    Z -->|Lua Promote & Dispatch| S[Scheduler & Reconciler]
+    S -->|XADD| ST[(Redis Streams<br/>Consumer Group)]
+    S -->|Repair / Recover| PG
+    ST -->|XREADGROUP / XAUTOCLAIM| W[AsyncIO Workers<br/>Leases, Heartbeats, Retries]
+    W -->|Fenced Updates| PG
+    W -->|Retry ZSET| Z
+    W -->|Terminal Failure| DLQ[(Dead Letter Queue<br/>Stream + Published Marker)]
+    D[Streamlit Dashboard :8501] -->|HTTP| N
 ```
 
-## Phase 5 Fault Tolerance & Safety Mechanisms
+## D. Core Technical Decisions
 
-- **Execution Leases & Heartbeat Renewal**: Workers acquire jobs with a PostgreSQL `clock_timestamp()`-based lease (`WORKER_LEASE_SECONDS=15`) and renew it periodically (`WORKER_HEARTBEAT_SECONDS=5`). Ownership loss cancels task execution without persisting stale results.
-- **Fencing Tokens & Delivery Generations**: Every acquisition increments `fencing_token` and every retry increments `delivery_generation`. All execution-owned updates conditionally match `(id, status=running, delivery_generation, lease_owner, fencing_token, lease_expires_at > clock_timestamp())`.
-- **Retries with Full Jitter**: Transient failures and timeouts retry up to `max_attempts` (default `3`) using capped exponential backoff with Full Jitter: `random.uniform(0, min(RETRY_MAX_DELAY_SECONDS, RETRY_BASE_DELAY_SECONDS * 2**(attempt-1)))`.
-- **Cooperative Execution Timeouts**: `asyncio.timeout(execution_timeout_seconds)` (default `30s`) wraps task handlers outside DB/heartbeat operations.
-- **Idempotent DLQ (`taskflow:jobs:dlq`)**: Terminal failures are published once per `<job_id>:<delivery_generation>` via Redis Lua (`taskflow:jobs:dlq:published`) and exposed via `GET /api/v1/jobs/dlq`.
-- **Crash Recovery & Reconciliation**:
-  - Workers run periodic bounded `XAUTOCLAIM` (`WORKER_RECOVERY_INTERVAL_SECONDS=2`, `WORKER_RECOVERY_MIN_IDLE_MS=15000`) respecting free concurrency slots and never invalidating valid leases.
-  - The scheduler runs keyset-paginated PostgreSQL–Redis reconciliation (`RECONCILIATION_INTERVAL_SECONDS=5`, `RECONCILIATION_BATCH_SIZE=100`) to repair missing initial/retry/DLQ publications and recover expired leases.
-- **Safe Acknowledgement Rules**: Messages are acknowledged (`XACK`) and matching dispatch markers (`taskflow:scheduler:dispatched`) are cleaned atomically via Lua only after durable DB commits (success, replacement retry scheduling, or confirmed DLQ publication).
-- **API Idempotency (`Idempotency-Key`)**:
-  - `POST /api/v1/jobs` accepts an optional case-sensitive `Idempotency-Key` header (max 255 chars, no whitespace/control chars, no duplicate headers).
-  - Canonical SHA-256 fingerprinting covers `task_type`, `payload`, `priority`, normalized UTC `scheduled_at`, `max_attempts`, and `execution_timeout_seconds`.
-  - Uses PostgreSQL `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id` followed by `SELECT` under `READ COMMITTED`.
-  - Response contract: `201` (new job), `200` + `Idempotency-Replayed: true` (equivalent replay, repairing missing pending delivery if needed), `409` (conflicting reuse), `422` (invalid header/payload), `503` with `job_id` (DB committed, Redis scheduling failed).
+- **Redis Streams instead of an in-memory queue**: Consumer groups, pending-entry lists (`XPENDING`), and `XAUTOCLAIM` survive worker crashes and support multi-process horizontal scaling.
+- **Redis Sorted Sets for priority and delayed scheduling**: Enables `O(log N)` priority/FIFO ordering and server-time delayed promotion via Lua without polling PostgreSQL on every tick.
+- **PostgreSQL leases and fencing tokens**: Prevents split-brain workers from overwriting newer execution state after lease expiration or GC/network pauses.
+- **Full Jitter retry backoff**: Spreads transient retry attempts across `[0, min(max_delay, base * 2^attempt)]` to prevent synchronized retry storms.
+- **PostgreSQL uniqueness for idempotency**: Guarantees duplicate-free job creation under concurrent identical submissions without a separate distributed lock service.
+- **Redis Lua for distributed rate limiting**: Evaluates and updates Token Bucket / Sliding Window state in a single atomic Redis operation using Redis server `TIME`.
+- **Transactional PostgreSQL admission control**: `SELECT ... FOR UPDATE` on `admission_control` guarantees `pending + running <= MAX_OUTSTANDING_JOBS` across concurrent API replicas, trading write serialization under extreme bursts for strict correctness.
 
-## Job Submission Examples
+## E. Performance Results (Phase 8 Isolated Benchmarks)
 
-Idempotent job submission:
+Measured on `Apple M1` (8 cores, 8 GB RAM; Docker 8 CPUs / 3.83 GB RAM), Python `3.13.1`, PostgreSQL `16.16`, Redis `7.4.12`, using an isolated Compose stack (`benchmarks/docker-compose.bench.yml`, revision `4e65309`). These are local laptop measurements, not production capacity guarantees. Full details: [benchmarks/results/summary.md](benchmarks/results/summary.md).
 
-```bash
-curl -i -X POST http://localhost:8000/api/v1/jobs \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: report-101-v1" \
-  -d '{
-    "task_type": "generate_report",
-    "payload": {"report_id": 101},
-    "priority": 10,
-    "max_attempts": 3,
-    "execution_timeout_seconds": 30
-  }'
-```
+| Benchmark | Configuration | Measured Throughput | Latency / Makespan | Unexpected Errors |
+|---|---|---|---|---|
+| **Worker AsyncIO Concurrency** | 60 × `generate_report(0.5s)`, `1×1` vs `1×3` | `1.855` → `5.174` jobs/s (**2.79×**) | `32.35s` → `11.60s` drain makespan | `0 / 60` |
+| **Worker Horizontal Scaling** | 60 × `generate_report(0.5s)`, `1×3` vs `2×3` vs `3×3` | `5.174` → `8.331` (**1.61×**) → `11.827` (**2.29×**) jobs/s | `11.60s` → `7.20s` → `5.07s` | `0 / 60` |
+| **API Read Scaling (`u=20`)** | 1 vs 2 vs 3 APIs via Nginx (`read_job`) | `172.8` → `313.2` (**1.81×**) → `294.2` req/s | `p95`: `300ms` → `22ms` → `49ms` | `0` |
+| **Token Bucket Lua (`c=50`)** | 1,000 direct Redis Lua decisions (accepted / saturated) | `11,007` / `13,328` decisions/s | `p95`: `4.49ms` / `3.89ms` (`136 B`/key) | `0` |
+| **Sliding Window Lua (`c=50`)** | 1,000 direct Redis Lua decisions (accepted / saturated) | `12,458` / `14,126` decisions/s | `p95`: `4.50ms` / `3.62ms` (`1,880 B`/50 entries) | `0` |
+| **Worker Crash Recovery** | 2 workers (`c=3`), 18 jobs, `docker kill` 1 worker | `18/18` completed (`3/3` interrupted recovered) | `21.04s` kill-to-all-terminal | `0` lost jobs |
+| **Short Endurance (`300s`)** | 2 APIs, 2 workers, `u=15` 70/30 mixed | `74.79` req/s (`22,417` accepted) | `mean 23.2ms`, `p95 41.0ms` | `2 / 22,419` (`0.009%`) |
+| **Redis Outage** | Bench Redis stopped during `POST`/`GET`, then restored | Fail-closed `503`, `0` leaked jobs | Resumed `201` → `completed` | `0` |
 
-Inspect DLQ jobs:
+## F. Quick Start
 
 ```bash
-curl "http://localhost:8000/api/v1/jobs/dlq?limit=20&offset=0"
-```
-
-## Docker Compose & Diagnostics
-
-```bash
+git clone <repo-url> && cd TaskFlow
+cp .env.example .env
 docker-compose up -d --build
-docker-compose up -d --scale worker=3
-docker-compose ps
-docker exec taskflow_redis redis-cli XINFO GROUPS taskflow:jobs
-docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
-docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 ```
-
-## Verification Summary
-
-- **Pytest**: `.venv/bin/pytest -q` passed **103/103 tests in 20.97s** across all Phases 1–7.
-- **Preliminary Concurrency & Backlog Experiments** *(not comprehensive benchmarks)*:
-  - Phase 3 (6 × 0.5s): 1 worker `concurrency=1` → `3.294s` (`max_concurrent=1`); `concurrency=3` → `1.235s` (`max_concurrent=3`); 3 workers × `concurrency=3` (18 jobs) → `1.272s` (`max_concurrent=9`).
-  - Phase 4 (3 workers × `concurrency=3`, 18 × 0.5s): `backlog=3` → `1.420s` (`12.68 jobs/s`); `backlog=9` → `1.219s` (`14.76 jobs/s`).
-- **Phase 5 Docker Verification**:
-  - 5C: Forced worker kill (`docker kill`) recovered expired lease (`completed`, `attempt_count=2`, `delivery_generation=1`); healthy `5.5s` job > `4s` lease completed without false retry (`attempt_count=1`); unqueued DB job reconciled and completed.
-  - 5D: 5 concurrent identical requests with `Idempotency-Key` returned `[201, 200, 200, 200, 200]` with 1 unique job ID (`attempt_count=1`); conflicting reuse returned `409`; replay returned `200` + `Idempotency-Replayed: true`.
-- **Phase 6B Distributed Docker Verification (`--scale api=3` behind Nginx)**:
-  - **Exp A (Load Balancing & Scaling)**: Round Robin across 3 unique `X-Instance-ID`s on `/health` and `/api/v1/jobs`, `/docs` returned `200`, scaling `api=2` then `api=3` converged after DNS refresh with zero 5xx errors.
-  - **Exp B (Shared Token Bucket)**: `capacity=5, refill_per_second=1` across 3 replicas: 10 concurrent requests → `5 × 201`, `5 × 429` (`Retry-After: 1`) across all 3 replicas; `201` after `2.2s` refill.
-  - **Exp C (Shared Sliding Window Log)**: `window_limit=4, window_seconds=3` across 3 replicas: 8 concurrent requests → `4 × 201`, `4 × 429` (`Retry-After: 3`) across all 3 replicas; 4 × `201` after `3.5s` window expiry.
-  - **Exp D (Atomic Queue Capacity)**: With `worker` stopped and `MAX_OUTSTANDING_JOBS=3`, 6 concurrent submissions across 3 replicas → `3 × 201`, `3 × 503` (`code=queue_full`, `Retry-After: 2`, `Cache-Control: no-store`); resumed admitting `201` after `worker` drained queue.
-  - **Exp E (Idempotency at Full Capacity)**: While at `3/3` capacity, equivalent `Idempotency-Key` replay returned `200` (`Idempotency-Replayed: true`) and conflicting reuse returned `409`.
-
-## Known Limitations
-
-- **At-least-once delivery**: TaskFlow provides at-least-once delivery, not exactly-once execution; fencing protects PostgreSQL state, not arbitrary external side effects.
-- **Eventual consistency**: PostgreSQL–Redis inconsistencies from mid-flight failures are repaired asynchronously by reconciliation.
-- **Cooperative timeouts**: `asyncio.timeout()` applies to cooperative async handlers, not blocking/CPU-bound Python code.
-- **Retention**: Historical stream entries, `taskflow:jobs:dlq:published` markers, and `idempotency_key` reservations are retained without automatic trimming/expiration.
-- **Phase 6B Trade-offs**:
-  - *Admission serialization*: `SELECT ... FOR UPDATE` on the singleton `admission_control` row serializes new job admissions across API replicas; under heavy submission bursts, requests wait up to `ADMISSION_LOCK_TIMEOUT_MS`.
-  - *Non-O(1) capacity check*: Counting `pending` and `running` rows inside the admission transaction is authoritative (self-healing with reconciliation/worker updates) rather than an O(1) cached counter.
-  - *Single infrastructure nodes & Redis rate-limit state*: PostgreSQL, Redis, and Nginx remain single containers in local Compose; Redis rate-limit state loss resets active windows/buckets.
-  - *DNS convergence*: Nginx resolves `api:8000` with `valid=5s`, so scaling replicas down/up may take up to ~5s to converge.
-
-## Testing
-
-```bash
-.venv/bin/pytest -q
-```
-
-## Rate Limiting & Admission Control (Phase 6)
-
-Protected `/api/v1/` routes enforce distributed Redis rate limiting (fail-closed `503` on Redis failure; `429` with `Retry-After`, `Cache-Control: no-store`, and `X-RateLimit-*` headers when exceeded) before database admission control.
-
-New job submissions (`POST /api/v1/jobs`) enforce atomic maximum outstanding-job capacity (`pending` + `running` < `MAX_OUTSTANDING_JOBS`), returning `503` (`code="queue_full"`, `Retry-After`, `Cache-Control: no-store`) when full. Idempotency replays (`200`) and conflicts (`409`) are resolved without consuming new capacity.
-
-```bash
-docker-compose up -d --build --scale api=3
-```
-
-```env
-RATE_LIMIT_ENABLED=true
-RATE_LIMIT_DEFAULT_ALGORITHM=token_bucket
-RATE_LIMIT_BUCKET_CAPACITY=30
-RATE_LIMIT_REFILL_PER_SECOND=10
-RATE_LIMIT_WINDOW_LIMIT=100
-RATE_LIMIT_WINDOW_SECONDS=60
-RATE_LIMIT_REDIS_TIMEOUT_MS=500
-RATE_LIMIT_API_KEYS_JSON={"demo-key":{"algorithm":"sliding_window","window_limit":20,"window_seconds":60}}
-MAX_OUTSTANDING_JOBS=1000
-QUEUE_FULL_RETRY_AFTER_SECONDS=2
-ADMISSION_LOCK_TIMEOUT_MS=2000
-```
-
-*(Changing algorithm or policy versions may reset limiter state; all API instances must share consistent policy configuration.)*
-
-## Monitoring Dashboard (Phase 7)
-
-TaskFlow includes a Streamlit infrastructure console (`monitoring/dashboard.py`) communicating exclusively with FastAPI over HTTP (`http://nginx:8000` inside Compose):
 
 - **Dashboard**: `http://localhost:8501`
 - **API (Nginx)**: `http://localhost:8000`
 - **Swagger Docs**: `http://localhost:8000/docs`
 
 ```bash
-docker-compose up -d --build
+# Submit a sample job
+curl -s -X POST http://localhost:8000/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"task_type":"generate_report","payload":{"report_id":101,"duration":0.5},"priority":5}'
+
+# Scale API and worker replicas independently
+docker-compose up -d --scale api=3 --scale worker=3
+
+# Run automated tests
+.venv/bin/pytest -q
+
+# Run isolated benchmarks
+PYTHONPATH=. .venv-bench/bin/python -m benchmarks.run_benchmarks --only worker
 ```
 
-### Navigation Sections
+## G. Dashboard
 
-1. **System Overview**: Live job counts, workers, API replicas, 60s throughput, approx. p95 latency, capacity utilization, 15-minute completion series, recent activity, and architecture diagram.
-2. **Task Processing**: Paginated job management, single-job inspector, bounded ready/delayed/retry queue previews, live worker heartbeats, and transactional capacity monitoring.
-3. **Fault Tolerance & Reliability**: Multi-attempt counts, pending retries, observed expired-lease recoveries and reconciliation repairs, mechanism summaries, and read-only DLQ table.
-4. **Rate Limiting & API Traffic**: Shared application latency (`mean`, approximate `p50`/`p95` from histogram buckets), status distribution, Token Bucket and Sliding Window Log counters, and per-replica request distribution.
-5. **Playground & Engineering**: Interactive job presets (`echo`, `generate_report`, `flaky_task`, `fail_task`, `slow_task`), idempotency replay/conflict checks, bounded Rate-Limiter burst demonstrations (`<= 20` requests, `<= 10` concurrent), detailed architecture diagram, engineering matrix, and previously verified experiment results.
+The Streamlit infrastructure console (`monitoring/dashboard.py`) communicates exclusively with FastAPI via HTTP and provides five navigation sections:
 
-### Telemetry & Limitations
+1. **System Overview**: Live job counts, workers, API instances, 60s throughput, approx. p95 latency, capacity utilization, 15m completion chart, recent jobs, and architecture diagram.
+2. **Task Processing**: Paginated job list, single-job inspector, bounded ready/delayed/retry previews, live worker heartbeats, and capacity metrics.
+3. **Fault Tolerance & Reliability**: Multi-attempt and retry counts, observed recoveries/repairs, mechanism summaries, and read-only DLQ table.
+4. **Rate Limiting & API Traffic**: Shared application latency (`mean`, `p50`, `p95`), status distribution, Token Bucket and Sliding Window counters, and per-replica traffic distribution.
+5. **Playground & Engineering**: Interactive job presets (`echo`, `generate_report`, `flaky_task`, `fail_task`, `slow_task`), idempotency replay/conflict checks, bounded Rate-Limiter bursts, architecture diagram, engineering matrix, and recorded Phase 8 benchmark results.
 
-- Metrics are observational: Redis telemetry (latency histograms, rate-limit counters, recovery counters) resets if Redis state is cleared, and pre-instrumentation history is unavailable.
-- Service liveness is heartbeat-based (`MONITORING_HEARTBEAT_INTERVAL_SECONDS=5`, `MONITORING_HEARTBEAT_TTL_SECONDS=15`) and indicates observed liveness rather than guaranteed readiness.
-- API `p50`/`p95` latencies are approximate values interpolated from combined Redis histogram buckets (`5..5000ms` + overflow) excluding `/health`, `/docs`, and `/api/v1/metrics`.
-- Phase 7 Docker verification (`--scale api=2 --scale worker=2`): `dashboard` returned `200` on `:8501`; `/api/v1/metrics` reported `2` live APIs, `2` live workers, `1` scheduler, `completed=134`, `failed=6`, `dlq_confirmed=4`, `mean=32.89ms`, `p95=95.0ms`; stopping `taskflow-worker-2` expired its heartbeat after the 15s TTL (`1` live worker remaining). Browser screenshot inspection was unavailable in this environment (no `chrome_devtools` MCP loaded).
+*(Note: Visual browser screenshot inspection was unavailable in this session because Chrome DevTools MCP was not loaded.)*
+
+## H. API Examples
+
+```bash
+# 1. Submit immediate job -> 201 Created
+curl -X POST http://localhost:8000/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"task_type":"echo","payload":{"msg":"hello"}}'
+
+# 2. Retrieve job status -> 200 OK
+curl http://localhost:8000/api/v1/jobs/<job_id>/status
+
+# 3. Delayed + high-priority submission (1 = highest) -> 201 Created
+curl -X POST http://localhost:8000/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"task_type":"generate_report","payload":{"report_id":7},"priority":1,"scheduled_at":"2030-01-01T00:00:00Z"}'
+
+# 4. Idempotent replay -> 200 OK with Idempotency-Replayed: true (409 on payload conflict)
+curl -i -X POST http://localhost:8000/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: req-123" \
+  -d '{"task_type":"echo","payload":{"msg":"hello"}}'
+```
+
+- **Rate-limited (`429`)**: Returns `Retry-After`, `Cache-Control: no-store`, and `X-RateLimit-*` headers.
+- **Queue capacity full (`503`)**: Returns `{"code":"queue_full",...}` with `Retry-After` and `Cache-Control: no-store`.
+
+## I. Reliability Guarantees and Limitations
+
+- **At-least-once delivery**: TaskFlow guarantees at-least-once delivery, not exactly-once execution.
+- **Fencing scope**: Monotonic fencing tokens protect PostgreSQL state transitions, not arbitrary external side effects.
+- **Cross-database eventual consistency**: PostgreSQL–Redis inconsistencies from mid-flight failures are repaired asynchronously by reconciliation.
+- **Cooperative timeouts**: `asyncio.timeout()` applies to cooperative async handlers, not blocking CPU-bound Python code.
+- **Single shared PostgreSQL, Redis, and Nginx**: Local Docker Compose uses single nodes for PostgreSQL, Redis, and Nginx.
+- **Redis state loss**: Losing Redis resets active rate-limit windows/buckets and telemetry histograms/counters (job records remain durable in PostgreSQL).
+- **Admission-lock contention**: Serialized `SELECT ... FOR UPDATE` on `admission_control` bounds capacity accurately at the cost of write contention under heavy bursts.
+- **Stream/DLQ retention**: Historical stream entries, `taskflow:jobs:dlq:published` markers, and `idempotency_key` rows are retained without automatic pruning.
+- **Monitoring boundaries**: API `p50`/`p95` latencies are histogram approximations excluding `/health`, `/docs`, and `/api/v1/metrics`; heartbeats (`TTL=15s`) indicate observed liveness rather than guaranteed readiness.
+- **Local scope**: Designed as a localhost engineering system, not a multi-tenant public portal.
+
+## J. Technology Stack
+
+- **API & Validation**: Python `3.12`/`3.13`, FastAPI, Uvicorn, Pydantic v2
+- **Persistence & Migrations**: PostgreSQL `16`, SQLAlchemy `2.0` (asyncpg), Alembic
+- **Queue, Scheduling & Rate Limiting**: Redis `7.4` (Streams, Sorted Sets, Lua scripting), `redis-py`
+- **Load Balancing & UI**: Nginx `1.27.3-alpine`, Streamlit `1.44.1`, Altair, `httpx`
+- **Testing, Benchmarking & CI**: Pytest, `pytest-asyncio`, Locust `2.32.6`, Docker Compose, GitHub Actions
+
+## K. Testing and CI
+
+- **Full test suite**: `.venv/bin/pytest -q` passed **106/106** tests after final Phase 8 correctness fixes.
+- **GitHub Actions**: Configured in [.github/workflows/ci.yml](.github/workflows/ci.yml) with PostgreSQL 16 and Redis 7.4 service containers, Compose validation, Alembic migration check, and `pytest -q`. *(Remote GitHub Actions execution has not been run yet because changes have not been pushed remotely.)*

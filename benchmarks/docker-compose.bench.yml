@@ -1,0 +1,143 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: taskflow
+      POSTGRES_PASSWORD: taskflow_password
+      POSTGRES_DB: taskflow_bench
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - bench_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow -d taskflow_bench"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - bench_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  migrate:
+    build: ..
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@db:5432/taskflow_bench
+    command: alembic upgrade head
+    restart: "no"
+
+  api:
+    build: ..
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: TaskFlow
+      APP_ENV: benchmark
+      DEBUG: "false"
+      LOG_LEVEL: WARNING
+      DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@db:5432/taskflow_bench
+      REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_ENABLED: ${BENCH_RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_DEFAULT_ALGORITHM: ${BENCH_RATE_LIMIT_DEFAULT_ALGORITHM:-token_bucket}
+      RATE_LIMIT_BUCKET_CAPACITY: ${BENCH_RATE_LIMIT_BUCKET_CAPACITY:-100000}
+      RATE_LIMIT_REFILL_PER_SECOND: ${BENCH_RATE_LIMIT_REFILL_PER_SECOND:-100000}
+      RATE_LIMIT_WINDOW_LIMIT: ${BENCH_RATE_LIMIT_WINDOW_LIMIT:-100000}
+      RATE_LIMIT_WINDOW_SECONDS: ${BENCH_RATE_LIMIT_WINDOW_SECONDS:-60}
+      RATE_LIMIT_REDIS_TIMEOUT_MS: ${BENCH_RATE_LIMIT_REDIS_TIMEOUT_MS:-1000}
+      RATE_LIMIT_API_KEYS_JSON: ${BENCH_RATE_LIMIT_API_KEYS_JSON:-{}}
+      MAX_OUTSTANDING_JOBS: ${BENCH_MAX_OUTSTANDING_JOBS:-5000}
+      QUEUE_FULL_RETRY_AFTER_SECONDS: ${BENCH_QUEUE_FULL_RETRY_AFTER_SECONDS:-2}
+      ADMISSION_LOCK_TIMEOUT_MS: ${BENCH_ADMISSION_LOCK_TIMEOUT_MS:-2000}
+      MONITORING_HEARTBEAT_INTERVAL_SECONDS: 5
+      MONITORING_HEARTBEAT_TTL_SECONDS: 15
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  nginx:
+    image: nginx:1.27.3-alpine
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18000:8000"
+    volumes:
+      - ../nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    restart: unless-stopped
+
+  scheduler:
+    build: ..
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: TaskFlow
+      APP_ENV: benchmark
+      DEBUG: "false"
+      LOG_LEVEL: WARNING
+      DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@db:5432/taskflow_bench
+      REDIS_URL: redis://redis:6379/0
+      SCHEDULER_MAX_STREAM_BACKLOG: ${BENCH_SCHEDULER_MAX_STREAM_BACKLOG:-20}
+      MONITORING_HEARTBEAT_INTERVAL_SECONDS: 5
+      MONITORING_HEARTBEAT_TTL_SECONDS: 15
+    restart: unless-stopped
+    command: python -m scheduler.scheduler
+
+  worker:
+    build: ..
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_NAME: TaskFlow
+      APP_ENV: benchmark
+      DEBUG: "false"
+      LOG_LEVEL: WARNING
+      DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@db:5432/taskflow_bench
+      REDIS_URL: redis://redis:6379/0
+      WORKER_CONCURRENCY: ${BENCH_WORKER_CONCURRENCY:-3}
+      WORKER_LEASE_SECONDS: ${BENCH_WORKER_LEASE_SECONDS:-15}
+      WORKER_HEARTBEAT_SECONDS: ${BENCH_WORKER_HEARTBEAT_SECONDS:-5}
+      WORKER_RECOVERY_INTERVAL_SECONDS: ${BENCH_WORKER_RECOVERY_INTERVAL_SECONDS:-2}
+      WORKER_RECOVERY_MIN_IDLE_MS: ${BENCH_WORKER_RECOVERY_MIN_IDLE_MS:-15000}
+      MONITORING_HEARTBEAT_INTERVAL_SECONDS: 5
+      MONITORING_HEARTBEAT_TTL_SECONDS: 15
+    stop_grace_period: 15s
+    command: python -m workers.worker
+
+volumes:
+  bench_postgres_data:
+  bench_redis_data:
+

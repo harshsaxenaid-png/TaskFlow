@@ -1,0 +1,12 @@
+{
+  "os": "Darwin 23.6.0 (arm64)",
+  "cpu_model": "Apple M1",
+  "host_cpu_cores": "8",
+  "host_memory_gb": 8.0,
+  "docker_cpus": "8",
+  "docker_memory_gb": 3.83,
+  "python_version": "3.13.1",
+  "postgres_version": "postgres (PostgreSQL) 16.16",
+  "redis_version": "Redis server v=7.4.12 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=6d565d4e3893fa59",
+  "git_revision": "4e65309"
+}

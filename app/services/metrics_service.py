@@ -339,8 +339,8 @@ async def _collect_redis_metrics(
     outcomes = _decode_hash(raw_outcomes)
 
     rl_map = _decode_hash(raw_rl_metrics)
-    rl_allowed = _to_int(rl_map.get("allowed"), 0)
-    rl_rejected = _to_int(rl_map.get("rejected"), 0)
+    rl_allowed = _to_int(rl_map.get("allowed_total"), 0)
+    rl_rejected = _to_int(rl_map.get("rejected_total"), 0)
     rl_total = rl_allowed + rl_rejected
     rl_rejection_pct = round((rl_rejected / rl_total) * 100.0, 2) if rl_total > 0 else 0.0
 
@@ -375,10 +375,10 @@ async def _collect_redis_metrics(
                 "total": rl_total,
                 "rejection_pct": rl_rejection_pct,
                 "redis_errors": _to_int(rl_map.get("redis_errors"), 0),
-                "token_bucket_allowed": _to_int(rl_map.get("token_bucket:allowed"), 0),
-                "token_bucket_rejected": _to_int(rl_map.get("token_bucket:rejected"), 0),
-                "sliding_window_allowed": _to_int(rl_map.get("sliding_window:allowed"), 0),
-                "sliding_window_rejected": _to_int(rl_map.get("sliding_window:rejected"), 0),
+                "token_bucket_allowed": _to_int(rl_map.get("token_bucket_allowed"), 0),
+                "token_bucket_rejected": _to_int(rl_map.get("token_bucket_rejected"), 0),
+                "sliding_window_allowed": _to_int(rl_map.get("sliding_window_allowed"), 0),
+                "sliding_window_rejected": _to_int(rl_map.get("sliding_window_rejected"), 0),
             },
             "queue_full_rejections": _to_int(outcomes.get("queue_full_rejections"), 0),
             "admission_unavailable_responses": _to_int(

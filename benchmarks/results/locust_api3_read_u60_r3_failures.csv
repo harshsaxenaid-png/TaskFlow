@@ -1,0 +1,3 @@
+Method,Name,Error,Occurrences
+GET,/api/v1/jobs/[id],CatchResponseError('Unexpected HTTP 502'),12
+GET,/api/v1/jobs/[id],CatchResponseError('Unexpected HTTP 503'),1

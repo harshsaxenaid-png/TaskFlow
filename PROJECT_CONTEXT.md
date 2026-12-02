@@ -13,7 +13,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 5. **Fault Tolerance and Recovery** *(Completed: 5A–5D)*
 6. Advanced Distributed API Rate Limiting & Admission Control *(Completed)*
 7. Monitoring Dashboard *(Completed)*
-8. Final Testing and Deployment
+8. Final Testing, Benchmarking, CI and Deployment *(Completed)*
 
 ## Current Folder Structure
 
@@ -224,6 +224,15 @@ TaskFlow/
   - `.venv/bin/pytest -q`: **103/103 tests passed in 20.97s** (96 existing + 7 in `tests/test_monitoring.py`).
   - Docker Compose (`--scale api=2 --scale worker=2`): `:8501` served `200`; `/api/v1/metrics` reflected 2 APIs, 2 workers, 1 scheduler, completed/delayed/retried/DLQ jobs, and worker heartbeat expiration after stopping `taskflow-worker-2`. Browser screenshot inspection was unavailable (`chrome_devtools` MCP not loaded).
 
-## Phase 8 Requirements (Next)
+## Phase 8 Implementation Details (Final Testing, Benchmarking, CI and Deployment)
 
-- Comprehensive load benchmarking (Locust), final end-to-end validation, and deployment polish.
+- **Correctness & Stabilization**:
+  - `tests/test_scheduler.py`: Stabilized `test_delayed_job_promotion_and_priority_selection` by anchoring `short_future` to authoritative Redis server `TIME` and polling Redis server `TIME` deterministically (5/5 consecutive passes).
+  - `app/services/metrics_service.py`: Fixed `taskflow:ratelimit:metrics` hash field names (`allowed_total`, `rejected_total`, `token_bucket_allowed`, `token_bucket_rejected`, `sliding_window_allowed`, `sliding_window_rejected`) to match `token_bucket.lua` and `sliding_window.lua`.
+  - `tests/test_phase8_correctness.py`: Added targeted regression tests for Sliding Window sequence TTL under backward clock movement, no retry on uncertain Redis Lua timeouts (fail-closed `503`), and `NOSCRIPT` fallback.
+- **CI & Isolated Benchmarking**:
+  - `.github/workflows/ci.yml`: Added GitHub Actions CI with PostgreSQL 16, Redis 7.4, `docker compose config -q`, `alembic upgrade head`, and `pytest -q`.
+  - `benchmarks/`: Added `docker-compose.bench.yml`, `requirements.txt`, `locustfile.py`, `worker_scaling.py`, `rate_limiter_benchmark.py`, `fault_recovery.py`, `run_benchmarks.py`, and `results/summary.md` + raw CSV/JSON artifacts.
+- **Verification**:
+  - Isolated Phase 8 benchmarks executed on Apple M1 (8 cores, 8 GB RAM): API scaling (`1..3` replicas), worker concurrency (`2.79x`) and horizontal scaling (`2.29x`), Redis Lua rate-limiter ops (`11k–14k` dec/s), crash recovery (`18/18` completed in `21.04s` after `docker kill`), Redis outage (`503` fail-closed, `0` leaked jobs), stress/spike (`661` offered RPS), and 5-minute endurance (`22,417` accepted requests, `p95=41ms`).
+  - Final local deployment verified (`:8000/health`, `:8000/docs`, `:8501`). Remote GitHub Actions and Chrome DevTools visual inspection remain unverified in this environment.

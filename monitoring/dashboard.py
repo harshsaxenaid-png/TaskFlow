@@ -1298,20 +1298,20 @@ def render_playground(client: TaskFlowApiClient) -> None:
 
         st.markdown(f"**Swagger API Documentation**: [{PUBLIC_API_URL}/docs]({PUBLIC_API_URL}/docs)")
 
-        st.markdown("#### Previously Verified Engineering Results")
+        st.markdown("#### Recorded Benchmark & Verification Results")
         st.caption(
-            "Recorded from Phases 3–6B verification runs (not live metrics or formal Phase 8 benchmarks)."
+            "Recorded from isolated Phase 8 benchmarks and Phase 5–6 verification runs on Apple M1 (not live metrics)."
         )
         verified_df = pd.DataFrame(
             [
-                {"Experiment": "Worker Concurrency (Phase 3, 6 x 0.5s)", "Condition": "1 worker concurrency=1 vs concurrency=3", "Observed Result": "3.294s (max=1) vs 1.235s (max=3)"},
-                {"Experiment": "Horizontal Worker Scaling (Phase 3, 18 x 0.5s)", "Condition": "3 workers x concurrency=3", "Observed Result": "1.272s total, max_concurrent=9"},
-                {"Experiment": "Crash Recovery (Phase 5C)", "Condition": "Forced docker kill mid-job", "Observed Result": "Expired lease recovered; completed attempt_count=2, gen=1"},
-                {"Experiment": "Concurrent Idempotency (Phase 5D)", "Condition": "5 simultaneous identical POSTs + conflict", "Observed Result": "[201, 200, 200, 200, 200], 1 job ID; conflict -> 409"},
-                {"Experiment": "Nginx Round Robin & Scaling (Phase 6B)", "Condition": "--scale api=3 -> api=2 -> api=3", "Observed Result": "3 unique X-Instance-IDs, zero 5xx errors"},
-                {"Experiment": "Shared Token Bucket (Phase 6B, 3 APIs)", "Condition": "cap=5, refill=1/s, 10 concurrent requests", "Observed Result": "5 x 201, 5 x 429 (Retry-After: 1); 201 after 2.2s"},
-                {"Experiment": "Shared Sliding Window (Phase 6B, 3 APIs)", "Condition": "limit=4 / 3s, 8 concurrent requests", "Observed Result": "4 x 201, 4 x 429 (Retry-After: 3); 4 x 201 after 3.5s"},
-                {"Experiment": "Atomic Queue Capacity (Phase 6B, 3 APIs)", "Condition": "MAX_OUTSTANDING_JOBS=3, 6 concurrent POSTs", "Observed Result": "3 x 201, 3 x 503 (queue_full); replay 200, conflict 409 at 3/3"},
+                {"Experiment": "API Scaling (Phase 8, u=20 read)", "Condition": "1 vs 2 vs 3 API replicas via Nginx", "Observed Result": "172.8 -> 313.2 (1.81x, p95 22ms) -> 294.2 req/s"},
+                {"Experiment": "Worker AsyncIO Concurrency (Phase 8)", "Condition": "60 x 0.5s generate_report, 1x1 vs 1x3", "Observed Result": "32.35s (1.86 jobs/s) vs 11.60s (5.17 jobs/s, 2.79x)"},
+                {"Experiment": "Worker Horizontal Scaling (Phase 8)", "Condition": "60 x 0.5s, 1x3 vs 2x3 vs 3x3", "Observed Result": "11.60s -> 7.20s (1.61x) -> 5.07s (11.83 jobs/s, 2.29x)"},
+                {"Experiment": "Rate-Limiter Lua Ops (Phase 8, c=50)", "Condition": "1,000 Redis Lua decisions (accepted / saturated)", "Observed Result": "TB: 11.0k/13.3k dec/s (136B); SW: 12.5k/14.1k dec/s (1,880B)"},
+                {"Experiment": "Worker Crash Recovery (Phase 8)", "Condition": "18 jobs (12x4s + 6 flaky), docker kill 1 worker", "Observed Result": "3/3 interrupted recovered; 18/18 completed in 21.04s"},
+                {"Experiment": "Redis Outage Fail-Closed (Phase 8)", "Condition": "Stop bench Redis during POST/GET, then restore", "Observed Result": "503 fail-closed, 0 leaked jobs; resumed 201 -> completed"},
+                {"Experiment": "Short Endurance (Phase 8, 5 min)", "Condition": "2 APIs, 2 workers, u=15 mixed 70/30", "Observed Result": "22,417 accepted (74.79 req/s, p95 41ms), 0.009% errors"},
+                {"Experiment": "Concurrent Idempotency & Queue Cap (5D/6B)", "Condition": "5 identical POSTs + MAX_OUTSTANDING_JOBS=3", "Observed Result": "[201, 200x4], conflict 409; queue_full 503 at cap"},
             ]
         )
         st.dataframe(verified_df, use_container_width=True, hide_index=True)

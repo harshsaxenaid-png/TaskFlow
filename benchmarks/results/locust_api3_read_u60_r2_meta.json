@@ -1,0 +1,16 @@
+{
+  "workload": "read_job",
+  "status_codes": {
+    "200": 4542,
+    "502": 1
+  },
+  "instance_counts": {
+    "5f0614e02c1d-1": 3114,
+    "8eab9c809904-1": 688,
+    "66d3f976bfdf-1": 740
+  },
+  "outcomes": {
+    "accepted": 4542,
+    "unexpected_error": 1
+  }
+}

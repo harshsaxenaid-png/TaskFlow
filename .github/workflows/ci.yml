@@ -1,0 +1,74 @@
+name: TaskFlow CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: taskflow
+          POSTGRES_PASSWORD: taskflow_password
+          POSTGRES_DB: taskflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U taskflow -d taskflow_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install application and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config -q
+
+      - name: Run Alembic migrations on isolated test database
+        env:
+          DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@localhost:5432/taskflow_test
+          REDIS_URL: redis://localhost:6379/1
+        run: alembic upgrade head
+
+      - name: Run full Pytest regression suite
+        env:
+          DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@localhost:5432/taskflow_test
+          TEST_DATABASE_URL: postgresql+asyncpg://taskflow:taskflow_password@localhost:5432/taskflow_test
+          REDIS_URL: redis://localhost:6379/1
+          TEST_REDIS_URL: redis://localhost:6379/1
+        run: pytest -q
+

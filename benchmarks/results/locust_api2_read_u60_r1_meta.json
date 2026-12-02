@@ -1,0 +1,13 @@
+{
+  "workload": "read_job",
+  "status_codes": {
+    "200": 5748
+  },
+  "instance_counts": {
+    "66d3f976bfdf-1": 2849,
+    "8eab9c809904-1": 2899
+  },
+  "outcomes": {
+    "accepted": 5748
+  }
+}

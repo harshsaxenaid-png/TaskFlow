@@ -1,0 +1,129 @@
+{
+  "recorded_at": "2026-12-02T18:08:25.310237+00:00",
+  "lua_operation_benchmarks": [
+    {
+      "scenario": "Token Bucket (accepted, c=10)",
+      "algorithm": "token_bucket",
+      "workload": "accepted_unique_keys",
+      "total_requests": 1000,
+      "concurrency": 10,
+      "elapsed_seconds": 0.1617,
+      "decisions_per_sec": 6183.96,
+      "allowed": 1000,
+      "rejected": 0,
+      "mean_ms": 1.432,
+      "p50_ms": 1.328,
+      "p95_ms": 1.904,
+      "p99_ms": 3.361,
+      "sample_redis_key_bytes": 136
+    },
+    {
+      "scenario": "Sliding Window (accepted, c=10)",
+      "algorithm": "sliding_window",
+      "workload": "accepted_unique_keys",
+      "total_requests": 1000,
+      "concurrency": 10,
+      "elapsed_seconds": 0.2421,
+      "decisions_per_sec": 4130.35,
+      "allowed": 1000,
+      "rejected": 0,
+      "mean_ms": 2.212,
+      "p50_ms": 1.467,
+      "p95_ms": 7.065,
+      "p99_ms": 15.995,
+      "sample_redis_key_bytes": 128
+    },
+    {
+      "scenario": "Token Bucket (accepted, c=50)",
+      "algorithm": "token_bucket",
+      "workload": "accepted_unique_keys",
+      "total_requests": 1000,
+      "concurrency": 50,
+      "elapsed_seconds": 0.0908,
+      "decisions_per_sec": 11007.31,
+      "allowed": 1000,
+      "rejected": 0,
+      "mean_ms": 3.66,
+      "p50_ms": 3.131,
+      "p95_ms": 4.489,
+      "p99_ms": 15.713,
+      "sample_redis_key_bytes": 136
+    },
+    {
+      "scenario": "Sliding Window (accepted, c=50)",
+      "algorithm": "sliding_window",
+      "workload": "accepted_unique_keys",
+      "total_requests": 1000,
+      "concurrency": 50,
+      "elapsed_seconds": 0.0803,
+      "decisions_per_sec": 12458.37,
+      "allowed": 1000,
+      "rejected": 0,
+      "mean_ms": 3.217,
+      "p50_ms": 3.153,
+      "p95_ms": 4.501,
+      "p99_ms": 5.734,
+      "sample_redis_key_bytes": 128
+    },
+    {
+      "scenario": "Token Bucket (saturated shared key, c=50)",
+      "algorithm": "token_bucket",
+      "workload": "saturated_shared_key",
+      "total_requests": 1000,
+      "concurrency": 50,
+      "elapsed_seconds": 0.075,
+      "decisions_per_sec": 13328.42,
+      "allowed": 50,
+      "rejected": 950,
+      "mean_ms": 3.051,
+      "p50_ms": 3.031,
+      "p95_ms": 3.885,
+      "p99_ms": 4.205,
+      "sample_redis_key_bytes": 136
+    },
+    {
+      "scenario": "Sliding Window (saturated shared key, c=50)",
+      "algorithm": "sliding_window",
+      "workload": "saturated_shared_key",
+      "total_requests": 1000,
+      "concurrency": 50,
+      "elapsed_seconds": 0.0708,
+      "decisions_per_sec": 14126.26,
+      "allowed": 50,
+      "rejected": 950,
+      "mean_ms": 2.832,
+      "p50_ms": 2.795,
+      "p95_ms": 3.617,
+      "p99_ms": 4.113,
+      "sample_redis_key_bytes": 1880
+    }
+  ],
+  "distributed_http_enforcement": {
+    "token_bucket": {
+      "sent": 20,
+      "accepted_201": 10,
+      "rejected_429": 10,
+      "refill_after_1_6s_status": 201,
+      "replicas_hit": [
+        "18d0ef02188c-1",
+        "a1c5998543e4-1",
+        "c6bacd3e7da0-1"
+      ]
+    },
+    "sliding_window": {
+      "sent": 16,
+      "accepted_201": 8,
+      "rejected_429": 8,
+      "retry_after_min": 4,
+      "retry_after_max": 4,
+      "replicas_hit": [
+        "18d0ef02188c-1",
+        "a1c5998543e4-1",
+        "c6bacd3e7da0-1"
+      ]
+    },
+    "expected_db_jobs_created": 19,
+    "actual_db_jobs_created": 19,
+    "zero_leaked_jobs_on_429": true
+  }
+}

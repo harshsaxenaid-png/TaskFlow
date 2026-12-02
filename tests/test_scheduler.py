@@ -155,8 +155,10 @@ async def test_delayed_job_promotion_and_priority_selection(
     )
     imm_id = imm_resp.json()["id"]
 
-    # Short-delay job (0.4s)
-    short_future = datetime.now(timezone.utc) + timedelta(milliseconds=400)
+    # Short-delay job (0.35s relative to authoritative Redis server TIME)
+    r_sec, r_usec = await redis_client.time()
+    redis_now = datetime.fromtimestamp(r_sec + r_usec / 1_000_000.0, tz=timezone.utc)
+    short_future = redis_now + timedelta(milliseconds=350)
     short_resp = await client.post(
         "/api/v1/jobs",
         json={
@@ -176,8 +178,17 @@ async def test_delayed_job_promotion_and_priority_selection(
     entries_now = await redis_client.xrange(settings.redis_stream_name)
     assert [f["job_id"] for _, f in entries_now] == [imm_id]
 
-    # Wait until short_future becomes due, then run another cycle
-    await asyncio.sleep(0.55)
+    # Wait deterministically until authoritative Redis server TIME reaches short_future
+    deadline = asyncio.get_running_loop().time() + 3.0
+    while True:
+        cur_sec, cur_usec = await redis_client.time()
+        cur_redis_ts = cur_sec + cur_usec / 1_000_000.0
+        if cur_redis_ts >= short_future.timestamp():
+            break
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError("Timed out waiting for Redis server time to reach short_future")
+        await asyncio.sleep(0.05)
+
     promoted, dispatched = await scheduler.run_cycle()
     assert promoted == 1
     assert dispatched == 1

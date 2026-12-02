@@ -1,0 +1,13 @@
+{
+  "workload": "mixed",
+  "status_codes": {
+    "200": 2052,
+    "201": 870
+  },
+  "instance_counts": {
+    "66d3f976bfdf-1": 2922
+  },
+  "outcomes": {
+    "accepted": 2922
+  }
+}

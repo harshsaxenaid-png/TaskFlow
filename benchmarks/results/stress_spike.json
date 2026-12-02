@@ -1,0 +1,84 @@
+{
+  "recorded_at": "2026-12-02T18:12:24.632256+00:00",
+  "spike_result": {
+    "tag": "stress_spike_u80",
+    "workload": "mixed",
+    "users": 80,
+    "run_time_s": 20,
+    "request_count": 12893,
+    "failure_count": 14,
+    "rps": 661.39,
+    "mean_ms": 89.51,
+    "p50_ms": 43.0,
+    "p95_ms": 250.0,
+    "p99_ms": 1000.0,
+    "accepted_requests": 921,
+    "accepted_rps": 46.05,
+    "rate_limited_429": 12228,
+    "queue_full_503": 0,
+    "unexpected_errors": 14,
+    "status_codes": {
+      "200": 657,
+      "201": 264,
+      "429": 12228,
+      "503": 14
+    },
+    "instance_counts": {
+      "2e48525cb9fe-1": 4387,
+      "64bdfaf0c809-1": 4388,
+      "750da4ff7d8b-1": 4388
+    }
+  },
+  "docker_stats": [
+    {
+      "container": "taskflow_bench-api-2",
+      "cpu": "0.34%",
+      "mem_usage": "67.08MiB / 3.826GiB",
+      "mem_pct": "1.71%"
+    },
+    {
+      "container": "taskflow_bench-api-1",
+      "cpu": "0.21%",
+      "mem_usage": "67.13MiB / 3.826GiB",
+      "mem_pct": "1.71%"
+    },
+    {
+      "container": "taskflow_bench-api-3",
+      "cpu": "22.24%",
+      "mem_usage": "77.2MiB / 3.826GiB",
+      "mem_pct": "1.97%"
+    },
+    {
+      "container": "taskflow_bench-scheduler-1",
+      "cpu": "1.41%",
+      "mem_usage": "47.97MiB / 3.826GiB",
+      "mem_pct": "1.22%"
+    },
+    {
+      "container": "taskflow_bench-worker-1",
+      "cpu": "0.00%",
+      "mem_usage": "49.03MiB / 3.826GiB",
+      "mem_pct": "1.25%"
+    },
+    {
+      "container": "taskflow_bench-nginx-1",
+      "cpu": "0.06%",
+      "mem_usage": "7.887MiB / 3.826GiB",
+      "mem_pct": "0.20%"
+    },
+    {
+      "container": "taskflow_bench-db-1",
+      "cpu": "0.41%",
+      "mem_usage": "98.37MiB / 3.826GiB",
+      "mem_pct": "2.51%"
+    },
+    {
+      "container": "taskflow_bench-redis-1",
+      "cpu": "1.39%",
+      "mem_usage": "7.953MiB / 3.826GiB",
+      "mem_pct": "0.20%"
+    }
+  ],
+  "post_spike_health_status": 200,
+  "post_spike_outstanding_jobs": 0
+}

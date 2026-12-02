@@ -1,0 +1,23 @@
+{
+  "recorded_at": "2026-12-02T18:10:36.506083+00:00",
+  "worker_crash_recovery": {
+    "admitted_jobs": 18,
+    "victim_container": "taskflow_bench-worker-1",
+    "victim_lease_owner": "worker-cd6aaa25c781-1-0bf744b6",
+    "actively_interrupted_jobs": 3,
+    "interrupted_jobs_recovered_to_completed": 3,
+    "time_from_kill_to_all_terminal_seconds": 21.04,
+    "final_completed": 18,
+    "final_failed_dlq": 0,
+    "total_execution_attempts": 27,
+    "additional_attempts": 9,
+    "stranded_jobs": 0
+  },
+  "redis_dependency_failure": {
+    "post_during_outage_status": 503,
+    "get_during_outage_status": 503,
+    "jobs_created_during_outage": 0,
+    "post_after_restore_status": 201,
+    "post_restore_job_terminal_status": "completed"
+  }
+}

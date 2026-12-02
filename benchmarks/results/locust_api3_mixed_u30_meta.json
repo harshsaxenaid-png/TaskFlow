@@ -1,0 +1,17 @@
+{
+  "workload": "mixed",
+  "status_codes": {
+    "200": 1925,
+    "201": 839,
+    "502": 1
+  },
+  "instance_counts": {
+    "66d3f976bfdf-1": 801,
+    "5f0614e02c1d-1": 999,
+    "8eab9c809904-1": 964
+  },
+  "outcomes": {
+    "accepted": 2764,
+    "unexpected_error": 1
+  }
+}
