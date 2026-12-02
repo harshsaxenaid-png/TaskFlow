@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal
 from app.models.job import Job, JobStatus
+from monitoring.telemetry import increment_reliability_counter
 from scheduler.scheduling_queue import SchedulingQueue, make_delivery_key
 from task_queue.dead_letter import DeadLetterQueue
 from task_queue.redis_client import ensure_consumer_group
@@ -477,6 +478,16 @@ class Reconciler:
         dlq_rep, dlq_err = await self.reconcile_failed_dlq_batch()
         stats.dlq_repaired = dlq_rep
         stats.errors += dlq_err
+
+        if stats.expired_recovered > 0:
+            await increment_reliability_counter(
+                self.redis, "expired_lease_recoveries", stats.expired_recovered
+            )
+        repairs = stats.pending_repaired + stats.dlq_repaired
+        if repairs > 0:
+            await increment_reliability_counter(
+                self.redis, "reconciliation_repairs", repairs
+            )
 
         if stats.pending_repaired or stats.expired_recovered or stats.dlq_repaired:
             logger.info(

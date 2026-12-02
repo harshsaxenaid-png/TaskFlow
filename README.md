@@ -72,7 +72,7 @@ docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 
 ## Verification Summary
 
-- **Pytest**: `.venv/bin/pytest -q` passed **96/96 tests in 20.84s** across all Phases 1–6B.
+- **Pytest**: `.venv/bin/pytest -q` passed **103/103 tests in 20.97s** across all Phases 1–7.
 - **Preliminary Concurrency & Backlog Experiments** *(not comprehensive benchmarks)*:
   - Phase 3 (6 × 0.5s): 1 worker `concurrency=1` → `3.294s` (`max_concurrent=1`); `concurrency=3` → `1.235s` (`max_concurrent=3`); 3 workers × `concurrency=3` (18 jobs) → `1.272s` (`max_concurrent=9`).
   - Phase 4 (3 workers × `concurrency=3`, 18 × 0.5s): `backlog=3` → `1.420s` (`12.68 jobs/s`); `backlog=9` → `1.219s` (`14.76 jobs/s`).
@@ -129,3 +129,30 @@ ADMISSION_LOCK_TIMEOUT_MS=2000
 ```
 
 *(Changing algorithm or policy versions may reset limiter state; all API instances must share consistent policy configuration.)*
+
+## Monitoring Dashboard (Phase 7)
+
+TaskFlow includes a Streamlit infrastructure console (`monitoring/dashboard.py`) communicating exclusively with FastAPI over HTTP (`http://nginx:8000` inside Compose):
+
+- **Dashboard**: `http://localhost:8501`
+- **API (Nginx)**: `http://localhost:8000`
+- **Swagger Docs**: `http://localhost:8000/docs`
+
+```bash
+docker-compose up -d --build
+```
+
+### Navigation Sections
+
+1. **System Overview**: Live job counts, workers, API replicas, 60s throughput, approx. p95 latency, capacity utilization, 15-minute completion series, recent activity, and architecture diagram.
+2. **Task Processing**: Paginated job management, single-job inspector, bounded ready/delayed/retry queue previews, live worker heartbeats, and transactional capacity monitoring.
+3. **Fault Tolerance & Reliability**: Multi-attempt counts, pending retries, observed expired-lease recoveries and reconciliation repairs, mechanism summaries, and read-only DLQ table.
+4. **Rate Limiting & API Traffic**: Shared application latency (`mean`, approximate `p50`/`p95` from histogram buckets), status distribution, Token Bucket and Sliding Window Log counters, and per-replica request distribution.
+5. **Playground & Engineering**: Interactive job presets (`echo`, `generate_report`, `flaky_task`, `fail_task`, `slow_task`), idempotency replay/conflict checks, bounded Rate-Limiter burst demonstrations (`<= 20` requests, `<= 10` concurrent), detailed architecture diagram, engineering matrix, and previously verified experiment results.
+
+### Telemetry & Limitations
+
+- Metrics are observational: Redis telemetry (latency histograms, rate-limit counters, recovery counters) resets if Redis state is cleared, and pre-instrumentation history is unavailable.
+- Service liveness is heartbeat-based (`MONITORING_HEARTBEAT_INTERVAL_SECONDS=5`, `MONITORING_HEARTBEAT_TTL_SECONDS=15`) and indicates observed liveness rather than guaranteed readiness.
+- API `p50`/`p95` latencies are approximate values interpolated from combined Redis histogram buckets (`5..5000ms` + overflow) excluding `/health`, `/docs`, and `/api/v1/metrics`.
+- Phase 7 Docker verification (`--scale api=2 --scale worker=2`): `dashboard` returned `200` on `:8501`; `/api/v1/metrics` reported `2` live APIs, `2` live workers, `1` scheduler, `completed=134`, `failed=6`, `dlq_confirmed=4`, `mean=32.89ms`, `p95=95.0ms`; stopping `taskflow-worker-2` expired its heartbeat after the 15s TTL (`1` live worker remaining). Browser screenshot inspection was unavailable in this environment (no `chrome_devtools` MCP loaded).

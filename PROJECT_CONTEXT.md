@@ -12,7 +12,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 4. **Priority and Delayed Job Scheduling** *(Completed)*
 5. **Fault Tolerance and Recovery** *(Completed: 5A–5D)*
 6. Advanced Distributed API Rate Limiting & Admission Control *(Completed)*
-7. Monitoring Dashboard
+7. Monitoring Dashboard *(Completed)*
 8. Final Testing and Deployment
 
 ## Current Folder Structure
@@ -212,6 +212,18 @@ TaskFlow/
   - `96/96` pytest tests pass (`20.84s`), including `tests/test_admission_control.py` (7 tests) and `tests/test_idempotency.py` (6 tests).
   - Real distributed Docker Experiments A–E passed across `--scale api=3` behind Nginx.
 
-## Phase 7 Requirements (Next)
+## Phase 7 Implementation Details (Monitoring Dashboard & Telemetry)
 
-- Monitoring, metrics, and observability dashboard (not yet started).
+- **Backend Telemetry & Metrics API**:
+  - `monitoring/telemetry.py`: Best-effort, timeout-bounded (`0.25s`) Redis telemetry: Sorted Set service heartbeats (`api`, `worker`, `scheduler` using Redis server `TIME`, `MONITORING_HEARTBEAT_INTERVAL_SECONDS=5`, `MONITORING_HEARTBEAT_TTL_SECONDS=15`), `ApiLatencyMiddleware` recording shared status codes, expiring per-instance counts, and fixed latency histogram buckets (`5..5000ms` + overflow) excluding `/health`, `/docs`, and `/api/v1/metrics`, plus confirmed reliability recovery/repair counters.
+  - `app/services/metrics_service.py` & `app/api/metrics.py`: Added `GET /api/v1/metrics`, `GET /api/v1/metrics/queues/preview` (bounded top-20 ready/delayed/retry preview), and `GET /api/v1/metrics/jobs/{job_id}` (read-only execution diagnostics without exposing `idempotency_key` or `request_fingerprint`).
+  - Integrated heartbeats and recovery/outcome counters in `app/main.py`, `app/api/jobs.py`, `workers/worker.py`, `scheduler/scheduler.py`, and `scheduler/reconciliation.py`.
+- **Streamlit Dashboard & Compose Integration**:
+  - `monitoring/api_client.py`, `monitoring/dashboard.py`, `monitoring/.streamlit/config.toml`, `monitoring/Dockerfile`, `monitoring/requirements.txt`: Separate Streamlit `1.44.1` console on `:8501` with matte dark palette (`#181818` / `#222222` / `#B5A48B`), fragment-based auto-refresh (`5s`/`10s`/`30s`), `Retry-After` polling guard, and 5 sections (`System Overview`, `Task Processing`, `Fault Tolerance & Reliability`, `Rate Limiting & API Traffic`, `Playground & Engineering`).
+- **Verification**:
+  - `.venv/bin/pytest -q`: **103/103 tests passed in 20.97s** (96 existing + 7 in `tests/test_monitoring.py`).
+  - Docker Compose (`--scale api=2 --scale worker=2`): `:8501` served `200`; `/api/v1/metrics` reflected 2 APIs, 2 workers, 1 scheduler, completed/delayed/retried/DLQ jobs, and worker heartbeat expiration after stopping `taskflow-worker-2`. Browser screenshot inspection was unavailable (`chrome_devtools` MCP not loaded).
+
+## Phase 8 Requirements (Next)
+
+- Comprehensive load benchmarking (Locust), final end-to-end validation, and deployment polish.

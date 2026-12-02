@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import signal
+import socket
 import time
 
 from redis.asyncio import Redis
@@ -8,6 +10,7 @@ from redis.exceptions import RedisError
 
 from app.core.config import get_settings
 from app.db.session import engine
+from monitoring.telemetry import record_service_heartbeat, remove_service_heartbeat
 from scheduler.reconciliation import Reconciler
 from scheduler.scheduling_queue import LagUnavailableError, SchedulingQueue
 from task_queue.redis_client import create_redis_client, ensure_consumer_group
@@ -151,31 +154,47 @@ class Scheduler:
 
         poll_seconds = self.poll_interval_ms / 1000.0
         self._last_reconciliation_at = time.monotonic()
+        scheduler_id = f"{socket.gethostname()}-{os.getpid()}"
+        last_hb_at = 0.0
+        hb_interval = settings.monitoring_heartbeat_interval_seconds
+        hb_ttl = settings.monitoring_heartbeat_ttl_seconds
 
-        while not event.is_set():
-            try:
-                await self.run_cycle()
-                now_mono = time.monotonic()
-                if now_mono - self._last_reconciliation_at >= self.reconciliation_interval_seconds:
-                    self._last_reconciliation_at = now_mono
-                    await self.reconciler.reconcile_once()
-            except asyncio.CancelledError:
-                logger.info("Scheduler cancelled; shutting down")
-                break
-            except (RedisError, OSError) as exc:
-                logger.warning("Redis error in scheduler cycle: %s; retrying", exc)
+        try:
+            while not event.is_set():
                 try:
-                    await asyncio.wait_for(event.wait(), timeout=1.0)
+                    now_hb = time.monotonic()
+                    if now_hb - last_hb_at >= hb_interval:
+                        last_hb_at = now_hb
+                        await record_service_heartbeat(
+                            redis_client=self.redis,
+                            service_type="scheduler",
+                            instance_id=scheduler_id,
+                            ttl_seconds=hb_ttl,
+                        )
+                    await self.run_cycle()
+                    now_mono = time.monotonic()
+                    if now_mono - self._last_reconciliation_at >= self.reconciliation_interval_seconds:
+                        self._last_reconciliation_at = now_mono
+                        await self.reconciler.reconcile_once()
+                except asyncio.CancelledError:
+                    logger.info("Scheduler cancelled; shutting down")
+                    break
+                except (RedisError, OSError) as exc:
+                    logger.warning("Redis error in scheduler cycle: %s; retrying", exc)
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=1.0)
+                    except TimeoutError:
+                        continue
+                    continue
+                except Exception:
+                    logger.exception("Unexpected error in scheduler cycle; retrying")
+
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=poll_seconds)
                 except TimeoutError:
                     continue
-                continue
-            except Exception:
-                logger.exception("Unexpected error in scheduler cycle; retrying")
-
-            try:
-                await asyncio.wait_for(event.wait(), timeout=poll_seconds)
-            except TimeoutError:
-                continue
+        finally:
+            await remove_service_heartbeat(self.redis, "scheduler", scheduler_id)
 
 
 async def run_scheduler() -> None:

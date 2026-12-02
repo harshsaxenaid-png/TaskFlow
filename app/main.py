@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 import os
 import socket
@@ -12,8 +14,14 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.jobs import router as jobs_router
+from app.api.metrics import router as metrics_router
 from app.core.config import get_settings
 from app.db.session import engine, get_db
+from monitoring.telemetry import (
+    ApiLatencyMiddleware,
+    record_service_heartbeat,
+    remove_service_heartbeat,
+)
 from rate_limiter.middleware import RateLimitMiddleware
 from task_queue.redis_client import close_redis_client, get_redis_client
 
@@ -47,11 +55,38 @@ class InstanceHeaderMiddleware:
         await self.app(scope, receive, send_with_instance_id)
 
 
+async def _api_heartbeat_loop(stop_event: asyncio.Event) -> None:
+    interval = settings.monitoring_heartbeat_interval_seconds
+    ttl = settings.monitoring_heartbeat_ttl_seconds
+    while not stop_event.is_set():
+        try:
+            redis_client = await get_redis_client()
+            await record_service_heartbeat(
+                redis_client=redis_client,
+                service_type="api",
+                instance_id=INSTANCE_ID,
+                ttl_seconds=ttl,
+            )
+        except Exception:
+            logger.debug("API heartbeat loop iteration failed", exc_info=True)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except TimeoutError:
+            continue
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting %s (%s)", settings.app_name, settings.app_env)
-    await get_redis_client()
+    redis_client = await get_redis_client()
+    stop_event = asyncio.Event()
+    hb_task = asyncio.create_task(_api_heartbeat_loop(stop_event))
     yield
+    stop_event.set()
+    hb_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await hb_task
+    await remove_service_heartbeat(redis_client, "api", INSTANCE_ID)
     await close_redis_client()
     await engine.dispose()
     logger.info("Shutting down %s", settings.app_name)
@@ -65,6 +100,7 @@ app = FastAPI(
 )
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(InstanceHeaderMiddleware)
+app.add_middleware(ApiLatencyMiddleware, instance_id=INSTANCE_ID)
 
 
 @app.exception_handler(Exception)
@@ -77,6 +113,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 
 app.include_router(jobs_router, prefix="/api/v1")
+app.include_router(metrics_router, prefix="/api/v1")
 
 
 @app.get("/health", tags=["health"], summary="Check application, database, and Redis health")

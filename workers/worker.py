@@ -17,6 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal, engine
 from app.models.job import Job, JobStatus
+from monitoring.telemetry import (
+    increment_reliability_counter,
+    record_service_heartbeat,
+    remove_service_heartbeat,
+)
 from scheduler.scheduling_queue import SchedulingQueue, make_delivery_key
 from task_queue.dead_letter import DeadLetterQueue
 from task_queue.redis_client import create_redis_client, ensure_consumer_group
@@ -527,6 +532,7 @@ class Worker:
                         rng=self._rng,
                     )
                     if outcome in ("recovered_to_retry", "recovered_to_dlq"):
+                        await increment_reliability_counter(self.redis, "expired_lease_recoveries")
                         await self._ack_and_cleanup(message_id, job_id, message_gen)
                     return
 
@@ -1001,14 +1007,31 @@ class Worker:
 
         event = stop_event or asyncio.Event()
         self._last_recovery_at = time.monotonic()
+        last_service_hb_at = 0.0
+        hb_interval = settings.monitoring_heartbeat_interval_seconds
+        hb_ttl = settings.monitoring_heartbeat_ttl_seconds
         effective_block_ms = min(
             self.block_ms,
             max(50, int(self.recovery_interval_seconds * 1000)),
+            max(50, int(hb_interval * 1000)),
         )
 
         try:
             while not event.is_set():
                 self._reap_completed_tasks()
+                now_hb = time.monotonic()
+                if now_hb - last_service_hb_at >= hb_interval:
+                    last_service_hb_at = now_hb
+                    await record_service_heartbeat(
+                        redis_client=self.redis,
+                        service_type="worker",
+                        instance_id=self.consumer_name,
+                        ttl_seconds=hb_ttl,
+                        metadata={
+                            "concurrency": self.concurrency,
+                            "in_flight": len(self._active_tasks),
+                        },
+                    )
                 available_slots = self.concurrency - len(self._active_tasks)
 
                 if available_slots <= 0:
@@ -1069,6 +1092,7 @@ class Worker:
                         self._active_tasks.add(task)
         finally:
             await self._drain_active_tasks()
+            await remove_service_heartbeat(self.redis, "worker", self.consumer_name)
 
 
 async def run_worker() -> None:

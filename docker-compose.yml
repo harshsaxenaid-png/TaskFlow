@@ -171,6 +171,27 @@ services:
     stop_grace_period: 15s
     command: python -m workers.worker
 
+  dashboard:
+    build:
+      context: .
+      dockerfile: monitoring/Dockerfile
+    container_name: taskflow_dashboard
+    depends_on:
+      nginx:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      TASKFLOW_API_URL: ${TASKFLOW_API_URL:-http://nginx:8000}
+      TASKFLOW_PUBLIC_API_URL: ${TASKFLOW_PUBLIC_API_URL:-http://localhost:8000}
+      TASKFLOW_DASHBOARD_API_KEY: ${TASKFLOW_DASHBOARD_API_KEY:-}
+      TASKFLOW_DEMO_TB_API_KEY: ${TASKFLOW_DEMO_TB_API_KEY:-}
+      TASKFLOW_DEMO_SW_API_KEY: ${TASKFLOW_DEMO_SW_API_KEY:-}
+      DASHBOARD_REFRESH_SECONDS: ${DASHBOARD_REFRESH_SECONDS:-5}
+      MONITORING_HEARTBEAT_INTERVAL_SECONDS: ${MONITORING_HEARTBEAT_INTERVAL_SECONDS:-5}
+      MONITORING_HEARTBEAT_TTL_SECONDS: ${MONITORING_HEARTBEAT_TTL_SECONDS:-15}
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:

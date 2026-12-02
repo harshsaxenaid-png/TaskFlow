@@ -19,6 +19,7 @@ from app.schemas.job import (
 from app.services.admission_control import AdmissionTimeoutError, QueueFullError
 from app.services.idempotency import InvalidIdempotencyKeyError, validate_idempotency_key
 from app.services.job_service import IdempotencyConflictError, JobService
+from monitoring.telemetry import increment_api_outcome
 from task_queue.producer import JobQueueError
 from task_queue.redis_client import get_redis_client
 
@@ -76,6 +77,7 @@ async def create_job(
             content={"detail": str(exc)},
         )
     except QueueFullError as exc:
+        await increment_api_outcome(redis_client, "queue_full_rejections")
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
@@ -90,6 +92,7 @@ async def create_job(
             },
         )
     except AdmissionTimeoutError as exc:
+        await increment_api_outcome(redis_client, "admission_unavailable_responses")
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"code": "admission_unavailable", "detail": str(exc)},

@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     queue_full_retry_after_seconds: int = Field(default=2, ge=1, le=3600)
     admission_lock_timeout_ms: int = Field(default=2000, ge=50, le=60_000)
 
+    monitoring_heartbeat_interval_seconds: int = Field(default=5, ge=1, le=60)
+    monitoring_heartbeat_ttl_seconds: int = Field(default=15, ge=2, le=300)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -88,6 +91,10 @@ class Settings(BaseSettings):
         if self.retry_max_delay_seconds < self.retry_base_delay_seconds:
             raise ValueError(
                 "retry_max_delay_seconds must be >= retry_base_delay_seconds"
+            )
+        if self.monitoring_heartbeat_ttl_seconds <= self.monitoring_heartbeat_interval_seconds:
+            raise ValueError(
+                "monitoring_heartbeat_ttl_seconds must be greater than monitoring_heartbeat_interval_seconds"
             )
         default_policy = RateLimitPolicy(
             algorithm=self.rate_limit_default_algorithm,
