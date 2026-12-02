@@ -81,12 +81,12 @@ TaskFlow/
   - Independent async service running `promote_due_jobs` (draining all due batches) followed by `dispatch_ready_jobs`.
   - Suspends dispatch with rate-limited diagnostics if lag is unavailable, resuming automatically when lag recovers.
 - **Worker Safeguard & Docker Compose**:
-  - `workers/worker.py` adds a defensive `scheduled_at <= now + 1s` check during atomic `pending → running` acquisition, leaving unexpectedly early messages unacknowledged.
+  - `workers/worker.py` adds a strict Redis server-time `scheduled_at <= redis_now` check during atomic `pending → running` acquisition, leaving unexpectedly early messages unacknowledged.
   - `docker-compose.yml` adds `scheduler` (`taskflow_scheduler`), and gives `api` a healthcheck so `api` runs `alembic upgrade head` once before `scheduler` and `worker` start.
 
 ## Verification Results (Phase 4)
 
-- **Pytest**: `.venv/bin/pytest -v` passed **33/33 tests in 7.39s**.
+- **Pytest**: `.venv/bin/pytest -q` passed **35/35 tests in 7.07s**.
 - **Docker Compose Experiments**:
   - **Exp A**: Priority order `[1, 5, 10, 3, 8]` dispatched as `[10, 8, 5, 3, 1]`.
   - **Exp B**: Equal-priority jobs dispatched in exact FIFO order.

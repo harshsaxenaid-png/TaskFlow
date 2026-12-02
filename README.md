@@ -80,7 +80,7 @@ docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
 
 ## Phase 4 Verification Results
 
-- **Pytest**: `.venv/bin/pytest -v` passed **33/33 tests in 7.39s**.
+- **Pytest**: `.venv/bin/pytest -q` passed **35/35 tests in 7.07s**.
 - **Exp A (Priority)**: Submitted `[1, 5, 10, 3, 8]`; stream dispatch order matched `[10, 8, 5, 3, 1]`.
 - **Exp B (Equal-Priority FIFO)**: 5 jobs with priority `5` dispatched in exact submission order.
 - **Exp C (Delayed)**: Immediate job completed while 3s and 5s delayed jobs remained `pending`; both executed strictly after `scheduled_at` (`2026-12-02T12:42:10.801419Z` → `10.852159Z`, `12:42:12.802016Z` → `12.839024Z`).

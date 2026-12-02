@@ -353,3 +353,88 @@ async def test_scheduler_restart_preserves_queued_jobs(
     entries = await redis_client.xrange(settings.redis_stream_name)
     assert [f["job_id"] for _, f in entries] == [job_id]
 
+
+@pytest.mark.asyncio
+async def test_worker_strict_redis_time_blocks_0_5s_early_job(
+    client: AsyncClient,
+    redis_client: Redis,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    sec, usec = await redis_client.time()
+    redis_now = datetime.fromtimestamp(sec + usec / 1_000_000, tz=timezone.utc)
+    early_dt = redis_now + timedelta(milliseconds=500)
+
+    resp = await client.post(
+        "/api/v1/jobs",
+        json={
+            "task_type": "echo",
+            "payload": {"strict": True},
+            "scheduled_at": early_dt.isoformat(),
+        },
+    )
+    job_id = resp.json()["id"]
+
+    await ensure_consumer_group(redis_client)
+    await redis_client.xadd(settings.redis_stream_name, {"job_id": job_id})
+
+    worker = Worker(
+        redis_client=redis_client,
+        session_factory=session_factory,
+        consumer_name="test-strict-worker",
+        block_ms=100,
+        concurrency=1,
+    )
+    await worker.run_once()
+
+    detail = (await client.get(f"/api/v1/jobs/{job_id}")).json()
+    assert detail["status"] == "pending"
+    pending_info = await redis_client.xpending(
+        settings.redis_stream_name,
+        settings.redis_consumer_group,
+    )
+    assert pending_info["pending"] == 1
+
+
+@pytest.mark.asyncio
+async def test_existing_consumer_group_with_null_lag_suspends_and_resumes(
+    client: AsyncClient,
+    redis_client: Redis,
+    caplog,
+    monkeypatch,
+) -> None:
+    await ensure_consumer_group(redis_client)
+    resp = await client.post(
+        "/api/v1/jobs",
+        json={"task_type": "echo", "payload": {"null_lag": True}, "priority": 5},
+    )
+    job_id = resp.json()["id"]
+
+    queue = SchedulingQueue(redis_client=redis_client)
+    scheduler = Scheduler(
+        redis_client=redis_client,
+        queue=queue,
+        max_stream_backlog=5,
+        lag_warn_interval_seconds=0.0,
+    )
+
+    original_dispatch_script = queue._dispatch_script
+
+    async def null_lag_script(*args, **kwargs):
+        return ["ERR_LAG", "consumer group lag unavailable"]
+
+    monkeypatch.setattr(queue, "_dispatch_script", null_lag_script)
+    with caplog.at_level(logging.WARNING, logger="taskflow.scheduler"):
+        _, d1 = await scheduler.run_cycle()
+
+    assert d1 == 0
+    assert await redis_client.zcard(settings.redis_scheduler_ready_key) == 1
+    assert "suspending stream dispatch" in caplog.text
+
+    # Restore real Lua script -> automatic resumption
+    monkeypatch.setattr(queue, "_dispatch_script", original_dispatch_script)
+    _, d2 = await scheduler.run_cycle()
+    assert d2 == 1
+    assert await redis_client.zcard(settings.redis_scheduler_ready_key) == 0
+    entries = await redis_client.xrange(settings.redis_stream_name)
+    assert [f["job_id"] for _, f in entries] == [job_id]
+

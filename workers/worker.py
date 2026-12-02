@@ -5,7 +5,7 @@ import signal
 import socket
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from redis.asyncio import Redis
@@ -111,7 +111,9 @@ class Worker:
             await self._ack(message_id)
             return
 
-        # Short-lived session 1: atomically acquire pending job -> running.
+        # Short-lived session 1: atomically acquire pending job -> running using Redis server time.
+        sec, usec = await self.redis.time()
+        redis_now = datetime.fromtimestamp(sec + usec / 1_000_000, tz=timezone.utc)
         async with self.session_factory() as session:
             now = datetime.now(timezone.utc)
             acquire_stmt = (
@@ -121,7 +123,7 @@ class Worker:
                     Job.status == JobStatus.PENDING,
                     or_(
                         Job.scheduled_at.is_(None),
-                        Job.scheduled_at <= now + timedelta(seconds=1),
+                        Job.scheduled_at <= redis_now,
                     ),
                 )
                 .values(status=JobStatus.RUNNING, started_at=now, updated_at=now)
