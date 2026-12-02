@@ -1,97 +1,94 @@
 # TaskFlow
 
-TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 4 adds priority-based scheduling, delayed job execution (`scheduled_at`), Redis Sorted Sets with atomic Lua queue transfers, duplicate enqueue protection while queued, and bounded stream dispatch.
+TaskFlow is a distributed task processing engine with advanced API rate limiting. Phases 1–5 deliver the FastAPI backend, PostgreSQL persistence, Redis Streams delivery, concurrent/distributed workers, priority and delayed scheduling, and full Phase 5 fault tolerance (execution leases, fencing, retries with Full Jitter, cooperative timeouts, idempotent DLQ, `XAUTOCLAIM` crash recovery, PostgreSQL–Redis reconciliation, and API idempotency).
 
 ## Architecture
 
 ```text
-Client → FastAPI → PostgreSQL (pending) → Redis Sorted Sets (ready / delayed)
-                                                    │
-                                              Scheduler (Lua)
-                                                    │
-                                      Redis Streams (taskflow:jobs)
-                                                    │
-                                     Concurrent Workers (XREADGROUP)
-                                                    │
-                                    PostgreSQL (completed / failed) → Redis (XACK)
+Client (Idempotency-Key) → FastAPI → PostgreSQL (pending + SHA-256 fingerprint)
+                                            │
+                                            ▼
+                         Redis Sorted Sets (ready / delayed)
+                                            │
+                                  Scheduler + Reconciler (Lua)
+                                            │
+                               Redis Streams (taskflow:jobs)
+                                            │
+                   Concurrent Workers (XREADGROUP + XAUTOCLAIM + Leases)
+                                            │
+                       PostgreSQL (completed / failed) + DLQ (taskflow:jobs:dlq)
 ```
 
-- **PostgreSQL** is the source of truth for job metadata, `priority`, `scheduled_at`, status, payloads, results, and errors.
-- **Redis Sorted Sets**:
-  - `taskflow:scheduler:ready`: Score `-priority` (10 highest, 1 lowest); member `<16-digit-seq>:<job_id>` for strict equal-priority FIFO.
-  - `taskflow:scheduler:delayed`: Score `scheduled_at` in Unix milliseconds (rounded upward); member `<job_id>`.
-  - `taskflow:scheduler:sequence`: Monotonic counter for ready-queue FIFO ordering.
-  - `taskflow:scheduler:membership`: Hash mapping `<job_id>` → JSON metadata (`location`, `priority`, `member`) for duplicate enqueue protection while queued.
-- **Atomic Lua Transfers**: Enqueue, delayed-to-ready promotion (using Redis `TIME`), and ready-to-stream dispatch are executed atomically in Redis Lua, inserting into the destination before removing from the source.
+## Phase 5 Fault Tolerance & Safety Mechanisms
 
-## Bounded Stream Dispatch & Configuration
-
-To preserve priority effectiveness, the scheduler limits unread stream lag rather than dumping the entire ready queue into Redis Streams:
-
-```text
-available_capacity = max(0, SCHEDULER_MAX_STREAM_BACKLOG - current_unread_lag)
-dispatch_count     = min(available_capacity, SCHEDULER_BATCH_SIZE, ready_queue_size)
-```
-
-Key environment variables (`.env.example`):
-
-- `SCHEDULER_POLL_INTERVAL_MS=100`
-- `SCHEDULER_BATCH_SIZE=50`
-- `SCHEDULER_MAX_STREAM_BACKLOG=9`
-- `WORKER_CONCURRENCY=3`
+- **Execution Leases & Heartbeat Renewal**: Workers acquire jobs with a PostgreSQL `clock_timestamp()`-based lease (`WORKER_LEASE_SECONDS=15`) and renew it periodically (`WORKER_HEARTBEAT_SECONDS=5`). Ownership loss cancels task execution without persisting stale results.
+- **Fencing Tokens & Delivery Generations**: Every acquisition increments `fencing_token` and every retry increments `delivery_generation`. All execution-owned updates conditionally match `(id, status=running, delivery_generation, lease_owner, fencing_token, lease_expires_at > clock_timestamp())`.
+- **Retries with Full Jitter**: Transient failures and timeouts retry up to `max_attempts` (default `3`) using capped exponential backoff with Full Jitter: `random.uniform(0, min(RETRY_MAX_DELAY_SECONDS, RETRY_BASE_DELAY_SECONDS * 2**(attempt-1)))`.
+- **Cooperative Execution Timeouts**: `asyncio.timeout(execution_timeout_seconds)` (default `30s`) wraps task handlers outside DB/heartbeat operations.
+- **Idempotent DLQ (`taskflow:jobs:dlq`)**: Terminal failures are published once per `<job_id>:<delivery_generation>` via Redis Lua (`taskflow:jobs:dlq:published`) and exposed via `GET /api/v1/jobs/dlq`.
+- **Crash Recovery & Reconciliation**:
+  - Workers run periodic bounded `XAUTOCLAIM` (`WORKER_RECOVERY_INTERVAL_SECONDS=2`, `WORKER_RECOVERY_MIN_IDLE_MS=15000`) respecting free concurrency slots and never invalidating valid leases.
+  - The scheduler runs keyset-paginated PostgreSQL–Redis reconciliation (`RECONCILIATION_INTERVAL_SECONDS=5`, `RECONCILIATION_BATCH_SIZE=100`) to repair missing initial/retry/DLQ publications and recover expired leases.
+- **Safe Acknowledgement Rules**: Messages are acknowledged (`XACK`) and matching dispatch markers (`taskflow:scheduler:dispatched`) are cleaned atomically via Lua only after durable DB commits (success, replacement retry scheduling, or confirmed DLQ publication).
+- **API Idempotency (`Idempotency-Key`)**:
+  - `POST /api/v1/jobs` accepts an optional case-sensitive `Idempotency-Key` header (max 255 chars, no whitespace/control chars, no duplicate headers).
+  - Canonical SHA-256 fingerprinting covers `task_type`, `payload`, `priority`, normalized UTC `scheduled_at`, `max_attempts`, and `execution_timeout_seconds`.
+  - Uses PostgreSQL `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id` followed by `SELECT` under `READ COMMITTED`.
+  - Response contract: `201` (new job), `200` + `Idempotency-Replayed: true` (equivalent replay, repairing missing pending delivery if needed), `409` (conflicting reuse), `422` (invalid header/payload), `503` with `job_id` (DB committed, Redis scheduling failed).
 
 ## Job Submission Examples
 
-Immediate high-priority job:
+Idempotent job submission:
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/jobs \
+curl -i -X POST http://localhost:8000/api/v1/jobs \
   -H "Content-Type: application/json" \
-  -d '{"task_type": "generate_report", "payload": {"report_id": 101}, "priority": 10}'
+  -H "Idempotency-Key: report-101-v1" \
+  -d '{
+    "task_type": "generate_report",
+    "payload": {"report_id": 101},
+    "priority": 10,
+    "max_attempts": 3,
+    "execution_timeout_seconds": 30
+  }'
 ```
 
-Delayed job (timezone-aware timestamp, normalized to UTC):
+Inspect DLQ jobs:
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"task_type": "generate_report", "payload": {"report_id": 102}, "priority": 5, "scheduled_at": "2030-01-01T10:00:00Z"}'
+curl "http://localhost:8000/api/v1/jobs/dlq?limit=20&offset=0"
 ```
 
-## Docker Compose Commands
+## Docker Compose & Diagnostics
 
 ```bash
 docker-compose up -d --build
 docker-compose up -d --scale worker=3
 docker-compose ps
-docker-compose logs -f scheduler worker
-docker-compose up -d --scale worker=1
+docker exec taskflow_redis redis-cli XINFO GROUPS taskflow:jobs
+docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
+docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 ```
 
-## Lag Failure Diagnostics
+## Verification Summary
 
-If consumer-group `lag` is temporarily unavailable, the scheduler suspends new stream dispatch (preserving ready jobs and continuing delayed promotion) and logs warnings/errors. Inspect stream and group state with:
+- **Pytest**: `.venv/bin/pytest -q` passed **82/82 tests in 15.43s** across all Phases 1–5D.
+- **Preliminary Concurrency & Backlog Experiments** *(not comprehensive benchmarks)*:
+  - Phase 3 (6 × 0.5s): 1 worker `concurrency=1` → `3.294s` (`max_concurrent=1`); `concurrency=3` → `1.235s` (`max_concurrent=3`); 3 workers × `concurrency=3` (18 jobs) → `1.272s` (`max_concurrent=9`).
+  - Phase 4 (3 workers × `concurrency=3`, 18 × 0.5s): `backlog=3` → `1.420s` (`12.68 jobs/s`); `backlog=9` → `1.219s` (`14.76 jobs/s`).
+- **Phase 5 Docker Verification**:
+  - 5C: Forced worker kill (`docker kill`) recovered expired lease (`completed`, `attempt_count=2`, `delivery_generation=1`); healthy `5.5s` job > `4s` lease completed without false retry (`attempt_count=1`); unqueued DB job reconciled and completed.
+  - 5D: 5 concurrent identical requests with `Idempotency-Key` returned `[201, 200, 200, 200, 200]` with 1 unique job ID (`attempt_count=1`); conflicting reuse returned `409`; replay returned `200` + `Idempotency-Replayed: true`.
+
+## Known Limitations
+
+- **At-least-once delivery**: TaskFlow provides at-least-once delivery, not exactly-once execution; fencing protects PostgreSQL state, not arbitrary external side effects.
+- **Eventual consistency**: PostgreSQL–Redis inconsistencies from mid-flight failures are repaired asynchronously by reconciliation.
+- **Cooperative timeouts**: `asyncio.timeout()` applies to cooperative async handlers, not blocking/CPU-bound Python code.
+- **Retention**: Historical stream entries, `taskflow:jobs:dlq:published` markers, and `idempotency_key` reservations are retained without automatic trimming/expiration.
+
+## Testing
 
 ```bash
-docker exec taskflow_redis redis-cli XINFO GROUPS taskflow:jobs
-docker exec taskflow_redis redis-cli XINFO STREAM taskflow:jobs
-docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
+.venv/bin/pytest -q
 ```
-
-## Phase 4 Verification Results
-
-- **Pytest**: `.venv/bin/pytest -q` passed **35/35 tests in 7.07s**.
-- **Exp A (Priority)**: Submitted `[1, 5, 10, 3, 8]`; stream dispatch order matched `[10, 8, 5, 3, 1]`.
-- **Exp B (Equal-Priority FIFO)**: 5 jobs with priority `5` dispatched in exact submission order.
-- **Exp C (Delayed)**: Immediate job completed while 3s and 5s delayed jobs remained `pending`; both executed strictly after `scheduled_at` (`2026-12-02T12:42:10.801419Z` → `10.852159Z`, `12:42:12.802016Z` → `12.839024Z`).
-- **Exp D (Duplicate & Restart)**: 4 concurrent duplicate enqueues returned `duplicate`, `ready_count=1`; after scheduler/worker restart, job completed.
-- **Exp E (Dispatch Buffer, 3 workers × concurrency 3, 18 × 0.5s jobs)**:
-  - `SCHEDULER_MAX_STREAM_BACKLOG=3`: `18/18` completed in `1.420s` (`12.68 jobs/s`, `max_lag=3`, `max_concurrent=9`).
-  - `SCHEDULER_MAX_STREAM_BACKLOG=9`: `18/18` completed in `1.219s` (`14.76 jobs/s`, `max_lag=9`, `max_concurrent=9`).
-- **Exp F (Lag Unavailable, isolated Redis DB 1)**: Suspended dispatch (`dispatched=0`, `ready=1`), emitted warning, and automatically resumed (`dispatched=1`, `ready=0`) once group lag recovered.
-
-## Scheduling Guarantees and Limitations
-
-- Priority ordering applies to jobs waiting in `taskflow:scheduler:ready`; running jobs and already-dispatched stream messages are not preempted or reordered.
-- Sustained high-priority traffic can cause low-priority starvation (priority aging is not implemented).
-- Duplicate enqueue protection applies while a job is in the scheduling queues; retries, DLQ, crash recovery, and reconciliation belong to Phase 5.

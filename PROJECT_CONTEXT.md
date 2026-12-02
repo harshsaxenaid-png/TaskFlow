@@ -10,7 +10,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 2. **Redis Task Queue and Worker Engine** *(Completed)*
 3. **Concurrency and Distributed Workers** *(Completed)*
 4. **Priority and Delayed Job Scheduling** *(Completed)*
-5. Fault Tolerance and Recovery *(5A–5C Completed; 5D Pending)*
+5. **Fault Tolerance and Recovery** *(Completed: 5A–5D)*
 6. Advanced Distributed API Rate Limiting
 7. Monitoring Dashboard
 8. Final Testing and Deployment
@@ -27,7 +27,7 @@ TaskFlow/
 │   ├── db/ (__init__.py, session.py)
 │   ├── models/ (__init__.py, job.py)
 │   ├── schemas/ (__init__.py, job.py)
-│   └── services/ (__init__.py, job_service.py)
+│   └── services/ (__init__.py, job_service.py, idempotency.py)
 ├── task_queue/
 │   ├── __init__.py
 │   ├── redis_client.py
@@ -62,7 +62,8 @@ TaskFlow/
 │   ├── test_retry_policy.py
 │   ├── test_fault_tolerance.py
 │   ├── test_recovery.py
-│   └── test_reconciliation.py
+│   ├── test_reconciliation.py
+│   └── test_idempotency.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -160,6 +161,21 @@ TaskFlow/
   - `.venv/bin/pytest -q`: **76/76 tests passed in 14.74s** (64 Phase 1–5B + 12 Phase 5C tests).
   - Docker verification (`lease=4s`, `heartbeat=1s`): killed executing worker (`9ed4cf519e9b`), job `f5b9ca3f` recovered (`completed`, `attempt_count=2`, `delivery_generation=1`); healthy `5.5s` job completed without false retry (`attempt_count=1`, `delivery_generation=0`); unqueued DB-inserted job `633bde6c` reconciled and completed.
 
-## Remaining Phase 5 Stage
+## Phase 5D Implementation Details (API Idempotency and Final Integration)
 
-- **5D**: API idempotency keys, full integration tests, and comprehensive README update.
+- **Idempotency-Key & Canonical Fingerprinting** (`app/services/idempotency.py`, `app/api/jobs.py`):
+  - Validates optional `Idempotency-Key` header (case-sensitive, <= 255 chars, no whitespace/control chars, rejects duplicate headers with `422`).
+  - SHA-256 over canonical JSON (`sort_keys=True`, `separators=(",", ":")`, `allow_nan=False`) covering `task_type`, `payload`, `priority`, UTC-normalized `scheduled_at`, `max_attempts`, and `execution_timeout_seconds`.
+- **Atomic Insertion & Replay Repair** (`app/services/job_service.py`):
+  - Uses PostgreSQL `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id` followed by `SELECT` under `READ COMMITTED`.
+  - Returns `201` (new), `200` + `Idempotency-Replayed: true` (equivalent replay, resolving omitted defaults against existing job defaults if server defaults changed), `409` (fingerprint conflict), `422` (invalid header/non-finite floats), `503` with `job_id` (DB committed, Redis unconfirmed).
+  - Pending replays validate/repair the authoritative `delivery_generation` via `Reconciler.has_valid_delivery_path()`; running/terminal replays never re-enqueue.
+- **Verification (5D)**:
+  - `.venv/bin/pytest -q`: **82/82 tests passed in 15.43s**.
+  - Docker verification: 5 concurrent identical `Idempotency-Key` requests returned `[200, 200, 200, 200, 201]` with 1 job ID (`attempt_count=1`), conflict returned `409`, completed replay returned `200` (`Idempotency-Replayed: true`), and unkeyed request returned `201` with a distinct ID.
+
+## Phase 6 Requirements (Advanced Distributed API Rate Limiting)
+
+- Implement distributed API rate limiting (e.g., Redis-backed token bucket / sliding window) across API instances.
+- Add Nginx reverse proxy / load balancer and multi-instance FastAPI scaling in Docker Compose.
+- Add rate-limit headers (`X-RateLimit-*`, `Retry-After`) and `429 Too Many Requests` handling.

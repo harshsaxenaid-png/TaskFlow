@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +16,8 @@ from app.schemas.job import (
     JobResponse,
     JobStatusResponse,
 )
-from app.services.job_service import JobService
+from app.services.idempotency import InvalidIdempotencyKeyError, validate_idempotency_key
+from app.services.job_service import IdempotencyConflictError, JobService
 from task_queue.producer import JobQueueError
 from task_queue.redis_client import get_redis_client
 
@@ -28,18 +29,62 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
     response_model=JobCreateResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Submit a new job",
+    responses={
+        200: {"description": "Idempotent replay of an existing job"},
+        201: {"description": "New job created and scheduled"},
+        409: {"description": "Idempotency-Key reused with a conflicting request"},
+        422: {"description": "Invalid request payload or Idempotency-Key header"},
+        503: {"description": "Job persisted in PostgreSQL but Redis scheduling failed"},
+    },
 )
 async def create_job(
     job_in: JobCreate,
+    request: Request,
+    idempotency_key_doc: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        description="Optional client-provided idempotency key (max 255 chars, case-sensitive).",
+    ),
     db: AsyncSession = Depends(get_db),
     redis_client: Redis = Depends(get_redis_client),
 ) -> JobCreateResponse | JSONResponse:
+    _ = idempotency_key_doc  # Documented in Swagger; inspect raw header list for duplicates.
     try:
-        job = await JobService.create_job(db, job_in, redis_client)
+        idempotency_key = validate_idempotency_key(request.headers.getlist("Idempotency-Key"))
+    except InvalidIdempotencyKeyError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": str(exc)},
+        )
+
+    try:
+        job, is_replay = await JobService.create_job(
+            db,
+            job_in,
+            redis_client,
+            idempotency_key=idempotency_key,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={"detail": str(exc)},
+        )
+    except IdempotencyConflictError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+        )
     except JobQueueError as exc:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": str(exc), "job_id": str(exc.job_id)},
+        )
+
+    if is_replay:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=JobCreateResponse.model_validate(job).model_dump(mode="json"),
+            headers={"Idempotency-Replayed": "true"},
         )
     return JobCreateResponse.model_validate(job)
 
@@ -132,4 +177,3 @@ async def get_job_status(
             detail=f"Job {job_id} not found",
         )
     return JobStatusResponse.model_validate(job)
-

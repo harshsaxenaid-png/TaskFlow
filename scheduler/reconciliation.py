@@ -172,7 +172,7 @@ class Reconciler:
         )
         return len(pending) > 0
 
-    async def _has_valid_delivery_path(self, job_id: uuid.UUID, generation: int) -> bool:
+    async def has_valid_delivery_path(self, job_id: uuid.UUID, generation: int) -> bool:
         """Check whether (job_id, generation) has a valid ready, delayed, or live stream path."""
         delivery_key = make_delivery_key(job_id, generation)
 
@@ -265,7 +265,7 @@ class Reconciler:
         errors = 0
         for job in jobs:
             try:
-                if await self._has_valid_delivery_path(job.id, job.delivery_generation):
+                if await self.has_valid_delivery_path(job.id, job.delivery_generation):
                     continue
 
                 # Revalidate authoritative DB state before repairing Redis
