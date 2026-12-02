@@ -2,12 +2,14 @@ from collections.abc import AsyncGenerator
 
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
 from app.db.session import Base, get_db
 from app.main import app
 from app.models.job import Job  # noqa: F401
+from task_queue.redis_client import create_redis_client, get_redis_client
 
 settings = get_settings()
 
@@ -25,26 +27,32 @@ async def db_engine():
 
 
 @pytest_asyncio.fixture
-async def db_session(db_engine) -> AsyncGenerator[AsyncSession, None]:
-    session_factory = async_sessionmaker(
+async def session_factory(db_engine):
+    return async_sessionmaker(
         bind=db_engine,
         class_=AsyncSession,
         expire_on_commit=False,
         autoflush=False,
     )
+
+
+@pytest_asyncio.fixture
+async def db_session(session_factory) -> AsyncGenerator[AsyncSession, None]:
     async with session_factory() as session:
         yield session
 
 
 @pytest_asyncio.fixture
-async def client(db_engine) -> AsyncGenerator[AsyncClient, None]:
-    session_factory = async_sessionmaker(
-        bind=db_engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-        autoflush=False,
-    )
+async def redis_client() -> AsyncGenerator[Redis, None]:
+    client = create_redis_client(settings.test_redis_url)
+    await client.flushdb()
+    yield client
+    await client.flushdb()
+    await client.aclose()
 
+
+@pytest_asyncio.fixture
+async def client(session_factory, redis_client: Redis) -> AsyncGenerator[AsyncClient, None]:
     async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
         async with session_factory() as session:
             try:
@@ -53,9 +61,12 @@ async def client(db_engine) -> AsyncGenerator[AsyncClient, None]:
                 await session.rollback()
                 raise
 
+    async def override_get_redis() -> Redis:
+        return redis_client
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_redis_client] = override_get_redis
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
     app.dependency_overrides.clear()
-

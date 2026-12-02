@@ -1,17 +1,23 @@
 import uuid
 
+from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.job import Job, JobStatus
 from app.schemas.job import JobCreate
+from task_queue.producer import publish_job
 
 
 class JobService:
     """Business logic for creating and querying jobs."""
 
     @staticmethod
-    async def create_job(db: AsyncSession, job_in: JobCreate) -> Job:
+    async def create_job(
+        db: AsyncSession,
+        job_in: JobCreate,
+        redis_client: Redis,
+    ) -> Job:
         job = Job(
             task_type=job_in.task_type,
             payload=job_in.payload,
@@ -21,6 +27,9 @@ class JobService:
         db.add(job)
         await db.commit()
         await db.refresh(job)
+
+        # Publish only after PostgreSQL commit succeeds.
+        await publish_job(redis_client, job.id)
         return job
 
     @staticmethod
@@ -53,4 +62,3 @@ class JobService:
         result = await db.execute(stmt)
         jobs = list(result.scalars().all())
         return jobs, total
-

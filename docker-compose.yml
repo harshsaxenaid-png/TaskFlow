@@ -17,11 +17,28 @@ services:
       retries: 10
       start_period: 5s
 
+  redis:
+    image: redis:7.4-alpine
+    container_name: taskflow_redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   api:
     build: .
     container_name: taskflow_api
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     environment:
       APP_NAME: ${APP_NAME:-TaskFlow}
@@ -29,10 +46,35 @@ services:
       DEBUG: ${DEBUG:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow_password}@db:5432/${POSTGRES_DB:-taskflow}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-taskflow:jobs}
+      REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-taskflow:workers}
+      WORKER_BLOCK_MS: ${WORKER_BLOCK_MS:-5000}
     ports:
       - "8000:8000"
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
+  worker:
+    build: .
+    container_name: taskflow_worker
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-TaskFlow}
+      APP_ENV: ${APP_ENV:-development}
+      DEBUG: ${DEBUG:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow_password}@db:5432/${POSTGRES_DB:-taskflow}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-taskflow:jobs}
+      REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-taskflow:workers}
+      REDIS_CONSUMER_NAME: ${REDIS_CONSUMER_NAME:-worker-1}
+      WORKER_BLOCK_MS: ${WORKER_BLOCK_MS:-5000}
+    command: sh -c "alembic upgrade head && python -m workers.worker"
+
 volumes:
   postgres_data:
-
+  redis_data:

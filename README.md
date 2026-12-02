@@ -1,85 +1,101 @@
 # TaskFlow
 
-TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 1 establishes the FastAPI backend foundation, PostgreSQL persistence with async SQLAlchemy 2.0, Alembic database migrations, and Docker Compose setup.
+TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 2 integrates Redis Streams and an independent asynchronous worker engine so submitted jobs execute in the background.
+
+## Architecture
+
+```text
+Client → FastAPI → PostgreSQL (pending) → Redis Streams (XADD) → Worker (XREADGROUP) → Task Execution → PostgreSQL (completed/failed) → Redis (XACK)
+```
+
+- **PostgreSQL** is the source of truth for job metadata, status, payloads, results, and errors.
+- **Redis Streams** (`taskflow:jobs`, consumer group `taskflow:workers`) delivers job IDs to the worker process.
+- **Worker** (`workers/worker.py`) consumes one job at a time using blocking `XREADGROUP`, updates `running` → `completed` / `failed`, and acknowledges messages with `XACK` only after the final database commit succeeds.
 
 ## Technology Stack
 
 - Python 3.12
 - FastAPI
-- PostgreSQL 16
-- SQLAlchemy 2.0 (async) + `asyncpg`
-- Pydantic & `pydantic-settings`
+- PostgreSQL 16 + SQLAlchemy 2.0 (async) + `asyncpg`
+- Redis 7.4 (AOF persistence) + `redis-py` (`redis.asyncio`)
 - Alembic
 - Docker Compose
 - Pytest & HTTPX
 
 ## Setup and Run
 
-### Option 1: Docker Compose (Recommended)
+### Docker Compose (Recommended)
 
-1. Copy `.env.example` to `.env` if you want to customize settings:
+1. Optionally copy `.env.example` to `.env` to customize settings:
    ```bash
    cp .env.example .env
    ```
-2. Start PostgreSQL and the FastAPI service (runs `alembic upgrade head` automatically):
+2. Build and start all services (`db`, `redis`, `api`, `worker`):
    ```bash
    docker-compose up --build -d
    ```
-3. Verify the API and Swagger documentation:
-   - Health check: `http://localhost:8000/health`
+3. Verify health and Swagger UI:
+   - Health check: `http://localhost:8000/health` (returns PostgreSQL and Redis status)
    - Swagger UI: `http://localhost:8000/docs`
 
-### Option 2: Local Development
+### Independent Worker Control
 
-1. Create and activate a virtual environment, then install dependencies:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
-2. Ensure PostgreSQL is running and create the `taskflow` and `taskflow_test` databases, then copy `.env.example` to `.env` and set `DATABASE_URL` to point to `localhost:5432`.
-3. Apply database migrations:
-   ```bash
-   alembic upgrade head
-   ```
-4. Start the FastAPI server:
-   ```bash
-   uvicorn app.main:app --reload
-   ```
+Stop or start the worker independently of the API:
+
+```bash
+docker-compose stop worker
+docker-compose start worker
+```
 
 ## Available API Endpoints
 
-- `POST /api/v1/jobs` — Submit a new job (returns `id` and `status` with HTTP `201`)
-- `GET /api/v1/jobs/{job_id}` — Retrieve complete job details
+- `POST /api/v1/jobs` — Submit a job (`201 Created`; returns `503` with `job_id` if Redis enqueueing fails)
+- `GET /api/v1/jobs/{job_id}` — Retrieve complete job details, including `result` or `error`
 - `GET /api/v1/jobs/{job_id}/status` — Retrieve job status and timestamps
 - `GET /api/v1/jobs` — List jobs with `limit`, `offset`, and optional `status` filter
-- `GET /health` — Check application and PostgreSQL health
+- `GET /health` — Check application, PostgreSQL, and Redis health
 
-## Example API Requests
+## Demonstration Tasks
 
-Submit a job:
+1. **`generate_report`**:
+   ```bash
+   curl -X POST http://localhost:8000/api/v1/jobs \
+     -H "Content-Type: application/json" \
+     -d '{"task_type": "generate_report", "payload": {"report_id": 101}, "priority": 5}'
+   ```
+2. **`echo`**:
+   ```bash
+   curl -X POST http://localhost:8000/api/v1/jobs \
+     -H "Content-Type: application/json" \
+     -d '{"task_type": "echo", "payload": {"message": "hello"}, "priority": 5}'
+   ```
+3. **`fail_task`**:
+   ```bash
+   curl -X POST http://localhost:8000/api/v1/jobs \
+     -H "Content-Type: application/json" \
+     -d '{"task_type": "fail_task", "payload": {"message": "simulated failure"}}'
+   ```
+
+Inspect job status and results:
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/jobs \
-  -H "Content-Type: application/json" \
-  -d '{
-    "task_type": "generate_report",
-    "payload": {"report_id": 101},
-    "priority": 5
-  }'
+curl http://localhost:8000/api/v1/jobs/<job_id>/status
+curl http://localhost:8000/api/v1/jobs/<job_id>
 ```
 
-List pending jobs:
+## Redis Streams Verification
+
+Inspect pending messages and consumer group state:
 
 ```bash
-curl "http://localhost:8000/api/v1/jobs?status=pending&limit=20&offset=0"
+docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
+docker exec taskflow_redis redis-cli XINFO GROUPS taskflow:jobs
 ```
 
 ## Testing
 
-Ensure the isolated test database (`taskflow_test`) exists and `TEST_DATABASE_URL` is configured, then run:
+Ensure isolated test databases (`taskflow_test` in PostgreSQL and Redis DB `1`) are available, then run:
 
 ```bash
-pytest -v
+.venv/bin/pytest -v
 ```
-

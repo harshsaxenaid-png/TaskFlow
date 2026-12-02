@@ -7,7 +7,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 ## Eight-Phase Development Roadmap
 
 1. **Backend Foundation** *(Completed)*
-2. Redis Task Queue and Worker Engine
+2. **Redis Task Queue and Worker Engine** *(Completed)*
 3. Concurrency and Distributed Workers
 4. Priority and Delayed Job Scheduling
 5. Fault Tolerance and Recovery
@@ -40,6 +40,14 @@ TaskFlow/
 │   └── services/
 │       ├── __init__.py
 │       └── job_service.py
+├── task_queue/
+│   ├── __init__.py
+│   ├── redis_client.py
+│   └── producer.py
+├── workers/
+│   ├── __init__.py
+│   ├── worker.py
+│   └── tasks.py
 ├── migrations/
 │   ├── env.py
 │   ├── script.py.mako
@@ -48,7 +56,8 @@ TaskFlow/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py
-│   └── test_jobs.py
+│   ├── test_jobs.py
+│   └── test_worker_queue.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -59,43 +68,50 @@ TaskFlow/
 └── README.md
 ```
 
-## Implemented Features (Phase 1)
+## Implemented Features
 
-- FastAPI application with lifespan management, logging, global unhandled exception handler, and automatic Swagger UI (`/docs`).
-- Environment-based configuration via `pydantic-settings` (`app/core/config.py`).
-- Async SQLAlchemy 2.0 + `asyncpg` engine and session dependency (`app/db/session.py`).
-- `jobs` table model (`app/models/job.py`) with UUID primary key, `task_type`, `payload` (JSONB), `status` enum (`pending`, `running`, `completed`, `failed`), `priority` (1–10, default 5 with DB check constraint), `result` (JSONB), `error` (text), and UTC timestamps (`created_at`, `updated_at`, `started_at`, `completed_at`).
-- Alembic async migration setup with initial migration `0001_create_jobs_table`.
-- REST endpoints in `app/api/jobs.py` and `app/main.py`:
-  - `POST /api/v1/jobs`
-  - `GET /api/v1/jobs/{job_id}`
-  - `GET /api/v1/jobs/{job_id}/status`
-  - `GET /api/v1/jobs`
-  - `GET /health`
-- Service layer (`app/services/job_service.py`) separating business logic and DB queries from API routes.
-- Docker Compose configuration with PostgreSQL 16 health checks and persistent volume.
-- Pytest async integration tests (`tests/test_jobs.py`) using an isolated test database (`taskflow_test`).
+### Phase 1
+- FastAPI application, async SQLAlchemy 2.0 + `asyncpg`, `jobs` table + Alembic migration `0001_create_jobs_table`, REST CRUD/list/health endpoints, and Docker Compose for API + PostgreSQL.
 
-## Important Architectural Decisions
+### Phase 2
+- **Redis Streams Integration** (`task_queue/redis_client.py`, `task_queue/producer.py`):
+  - `redis:7.4-alpine` with AOF persistence (`--appendonly yes`), `redis_data` volume, health check, and localhost-bound port `127.0.0.1:6379:6379`.
+  - Stream name: `taskflow:jobs` (`REDIS_STREAM_NAME`).
+  - Consumer group: `taskflow:workers` (`REDIS_CONSUMER_GROUP`), created idempotently with `XGROUP CREATE ... 0-0 MKSTREAM` (handling `BUSYGROUP` specifically).
+- **Producer** (`app/services/job_service.py`, `app/api/jobs.py`):
+  - Commits `pending` job to PostgreSQL first, then publishes `{"job_id": "<uuid>"}` via `XADD`.
+  - On Redis publication failure, retains the DB record, logs the failure with `job_id`, and returns HTTP `503` with `job_id`.
+- **Worker Engine & Task Handlers** (`workers/worker.py`, `workers/tasks.py`):
+  - Standalone `asyncio` worker using blocking `XREADGROUP` (`>`), processing one job at a time.
+  - Short-lived DB sessions: commits `running` + `started_at` before task execution, executes task outside any DB transaction, commits `completed`/`failed` + `result`/`error` + `completed_at`, and calls `XACK` only after the final DB commit succeeds.
+  - Task registry with `generate_report`, `echo`, and `fail_task`; unsupported task types fail cleanly.
+- **Health Endpoint** (`app/main.py`):
+  - `GET /health` checks both PostgreSQL and Redis connectivity.
 
-- **Layer separation**: Routes (`app/api/`), schemas (`app/schemas/`), business logic (`app/services/`), ORM models (`app/models/`), and DB session management (`app/db/`) are kept cleanly separated.
-- **Extensible schema**: The `jobs` table uses a PostgreSQL enum for `status` and nullable `result`/`error`/`started_at`/`completed_at` fields so future phases can add scheduling (`scheduled_at`), retries (`retry_count`, `max_retries`), and idempotency (`idempotency_key`) via additive Alembic migrations without redesigning existing columns.
-- **No premature execution**: Phase 1 only validates, persists, and retrieves jobs (`pending` status); no Redis queue or worker execution is present yet.
+## Job Lifecycle & Acknowledgement Strategy
 
-## Current Development Status
+- Lifecycle: `pending → running → completed` or `failed`.
+- **At-least-once delivery**: Redis messages are acknowledged (`XACK`) only after the final PostgreSQL status commit succeeds. If final DB persistence fails, the message remains pending in Redis.
 
-- Phase 1 is complete and fully verified with Docker Compose:
-  - Local Homebrew `postgresql@14` was stopped (preserving its data) to free port `5432`.
-  - `docker-compose up -d --build` built `taskflow-api` and started `taskflow_db` (healthy) and `taskflow_api`.
-  - Alembic migration `0001_create_jobs_table` applied cleanly on container startup.
-  - `GET /health` returned `200 OK` (`{"status":"healthy","database":"connected"}`) and `GET /docs` returned `200 OK`.
-  - Job submission (`POST /api/v1/jobs`), detail retrieval (`GET /api/v1/jobs/{id}`), and status retrieval (`GET /api/v1/jobs/{id}/status`) succeeded, and data persisted across `docker-compose restart`.
-  - Pytest integration suite passed **8/8 tests in 0.52s** against the containerized PostgreSQL `taskflow_test` database.
+## Known Limitations
 
-## Next Phase Requirements (Phase 2: Redis Task Queue and Worker Engine)
+- **PostgreSQL–Redis consistency gap**: If PostgreSQL commit succeeds and Redis `XADD` fails, the job remains `pending` in PostgreSQL without being queued (API returns `503` with `job_id`). Automatic reconciliation will be added in Phase 5.
+- **Phase 1 historical jobs**: Jobs created in Phase 1 before Redis integration remain `pending` because they were never published to Redis Streams.
+- **Single-threaded worker**: Only one worker processing one job at a time is implemented; concurrency, retries, DLQ, and crash recovery of abandoned pending messages belong to Phases 3 and 5.
 
-- Add Redis to `docker-compose.yml` and configuration settings.
-- Implement a Redis-backed task queue module (`queue/`) to enqueue job IDs upon `POST /api/v1/jobs`.
-- Implement a worker process (`workers/`) that pops jobs from Redis, updates job status (`running` -> `completed` / `failed`), stores `result` or `error`, and updates `started_at` / `completed_at`.
-- Add tests covering enqueueing and worker execution.
+## Verification Results (Phase 2)
 
+- **Docker Compose**: All 4 services (`taskflow_db`, `taskflow_redis`, `taskflow_api`, `taskflow_worker`) built and running.
+- **End-to-End Verification**:
+  - `GET /health` → `200 OK` (`{"status":"healthy","database":"connected","redis":"connected"}`).
+  - Stopped `worker`, submitted `generate_report` (`5c1cefd7-2438-4418-b0ff-dbc4dd2de624`), confirmed `pending`; started `worker` and confirmed `completed` with result.
+  - Submitted `fail_task` (`786a7efc-aa6a-4b00-8b3f-e3f9f879a1f6`), confirmed `failed` with `RuntimeError: docker_fail_test`.
+  - Verified `XPENDING taskflow:jobs taskflow:workers` returned `0`.
+  - Restarted all containers (`docker-compose restart`) and confirmed job results persisted.
+- **Pytest**: `.venv/bin/pytest -v` passed **15/15 tests in 2.77s** (8 Phase 1 tests + 7 Phase 2 tests).
+
+## Next Phase Requirements (Phase 3: Concurrency and Distributed Workers)
+
+- Support concurrent task execution within a worker (bounded `asyncio` concurrency) and multiple worker instances/replicas.
+- Ensure safe coordination and locking/atomic state transitions across distributed workers.
+- Add concurrency and multi-worker integration tests.

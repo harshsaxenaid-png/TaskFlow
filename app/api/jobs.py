@@ -1,6 +1,8 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -13,6 +15,8 @@ from app.schemas.job import (
     JobStatusResponse,
 )
 from app.services.job_service import JobService
+from task_queue.producer import JobQueueError
+from task_queue.redis_client import get_redis_client
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -26,8 +30,15 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 async def create_job(
     job_in: JobCreate,
     db: AsyncSession = Depends(get_db),
-) -> JobCreateResponse:
-    job = await JobService.create_job(db, job_in)
+    redis_client: Redis = Depends(get_redis_client),
+) -> JobCreateResponse | JSONResponse:
+    try:
+        job = await JobService.create_job(db, job_in, redis_client)
+    except JobQueueError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc), "job_id": str(exc.job_id)},
+        )
     return JobCreateResponse.model_validate(job)
 
 
