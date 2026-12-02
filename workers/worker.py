@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import os
 import random
@@ -19,8 +18,13 @@ from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal, engine
 from app.models.job import Job, JobStatus
 from scheduler.scheduling_queue import SchedulingQueue, make_delivery_key
-from task_queue.dead_letter import DeadLetterQueue, DlqPublishError
+from task_queue.dead_letter import DeadLetterQueue
 from task_queue.redis_client import create_redis_client, ensure_consumer_group
+from workers.recovery import (
+    ack_and_cleanup_marker,
+    publish_dlq_and_mark,
+    recover_expired_lease,
+)
 from workers.retry_policy import (
     ExecutionTimeoutError,
     calculate_backoff_delay,
@@ -45,7 +49,7 @@ def default_consumer_name() -> str:
 
 
 class Worker:
-    """Concurrent asynchronous Redis Streams worker with retries, timeouts, DLQ, and leases."""
+    """Concurrent asynchronous Redis Streams worker with crash recovery, leases, retries, timeouts, and DLQ."""
 
     def __init__(
         self,
@@ -62,6 +66,9 @@ class Worker:
         heartbeat_seconds: float | None = None,
         retry_base_delay: float | None = None,
         retry_max_delay: float | None = None,
+        recovery_interval_seconds: float | None = None,
+        recovery_min_idle_ms: int | None = None,
+        recovery_batch_size: int | None = None,
         rng: Callable[[float, float], float] = random.uniform,
         scheduling_queue: SchedulingQueue | None = None,
         dlq: DeadLetterQueue | None = None,
@@ -104,6 +111,22 @@ class Worker:
             if retry_max_delay is not None
             else settings.retry_max_delay_seconds
         )
+        self.recovery_interval_seconds = (
+            recovery_interval_seconds
+            if recovery_interval_seconds is not None
+            else settings.worker_recovery_interval_seconds
+        )
+        self.recovery_min_idle_ms = (
+            recovery_min_idle_ms
+            if recovery_min_idle_ms is not None
+            else settings.worker_recovery_min_idle_ms
+        )
+        self.recovery_batch_size = (
+            recovery_batch_size
+            if recovery_batch_size is not None
+            else settings.worker_recovery_batch_size
+        )
+
         self._rng = rng
         self.scheduling_queue = scheduling_queue or SchedulingQueue(
             redis_client=self.redis,
@@ -115,37 +138,35 @@ class Worker:
 
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._active_tasks: set[asyncio.Task[None]] = set()
+        self._recovery_cursor: str = "0-0"
+        self._last_recovery_at: float = 0.0
 
     async def _ack(self, message_id: str) -> None:
         await self.redis.xack(self.stream_name, self.group_name, message_id)
 
-    async def _clear_dispatch_marker(
+    async def _ack_and_cleanup(
         self,
+        message_id: str,
         job_id: uuid.UUID,
         generation: int,
-        expected_message_id: str | None = None,
     ) -> None:
-        key = make_delivery_key(job_id, generation)
-        if expected_message_id is None:
-            await self.redis.hdel(self.dispatched_key, key)
-            return
-        marker_raw = await self.redis.hget(self.dispatched_key, key)
-        if not marker_raw:
-            return
-        try:
-            marker = json.loads(marker_raw)
-            if marker.get("stream_id") == expected_message_id:
-                await self.redis.hdel(self.dispatched_key, key)
-        except Exception:
-            logger.warning("consumer=%s malformed dispatch marker for %s", self.consumer_name, key)
+        await ack_and_cleanup_marker(
+            redis_client=self.redis,
+            stream_name=self.stream_name,
+            group_name=self.group_name,
+            dispatched_key=self.dispatched_key,
+            message_id=message_id,
+            job_id=job_id,
+            delivery_generation=generation,
+        )
 
     async def _is_generation_tracked(self, job_id: uuid.UUID, generation: int) -> bool:
         key = make_delivery_key(job_id, generation)
-        in_membership = await self.redis.hexists(self.scheduling_queue.membership_key, key)
-        if in_membership:
+        if await self.redis.hexists(self.scheduling_queue.membership_key, key):
             return True
-        in_dispatched = await self.redis.hexists(self.dispatched_key, key)
-        return bool(in_dispatched)
+        if await self.redis.hexists(self.dispatched_key, key):
+            return True
+        return False
 
     async def _run_message_with_semaphore(self, message_id: str, fields: dict[str, Any]) -> None:
         async with self._semaphore:
@@ -243,42 +264,17 @@ class Worker:
         failed_at: datetime,
         failure_category: str,
     ) -> bool:
-        """Publish terminal failure to DLQ idempotently and record dead_lettered_at."""
-        try:
-            await self.dlq.publish(
-                job_id=job_id,
-                delivery_generation=delivery_generation,
-                task_type=task_type,
-                final_error=final_error,
-                attempt_count=attempt_count,
-                failed_at=failed_at.isoformat(),
-                failure_category=failure_category,
-            )
-        except DlqPublishError:
-            return False
-
-        try:
-            async with self.session_factory() as session:
-                db_now = func.clock_timestamp()
-                stmt = (
-                    update(Job)
-                    .where(
-                        Job.id == job_id,
-                        Job.status == JobStatus.FAILED,
-                        Job.dead_lettered_at.is_(None),
-                    )
-                    .values(dead_lettered_at=db_now, updated_at=db_now)
-                )
-                await session.execute(stmt)
-                await session.commit()
-        except Exception:
-            logger.exception(
-                "consumer=%s job_id=%s failed to record dead_lettered_at after DLQ publish",
-                self.consumer_name,
-                job_id,
-            )
-            return False
-        return True
+        return await publish_dlq_and_mark(
+            session_factory=self.session_factory,
+            dlq=self.dlq,
+            job_id=job_id,
+            delivery_generation=delivery_generation,
+            task_type=task_type,
+            final_error=final_error,
+            attempt_count=attempt_count,
+            failed_at=failed_at,
+            failure_category=failure_category,
+        )
 
     async def _execute_with_timeout(
         self,
@@ -296,7 +292,7 @@ class Worker:
             ) from exc
 
     async def process_message(self, message_id: str, fields: dict[str, Any]) -> None:
-        """Process a single Redis Stream message with retries, timeouts, DLQ, and fencing."""
+        """Process a single Redis Stream message with leases, retries, timeouts, DLQ, and recovery."""
         raw_job_id = fields.get("job_id")
         if not raw_job_id:
             logger.warning(
@@ -383,6 +379,7 @@ class Worker:
                             Job.status,
                             Job.delivery_generation,
                             Job.task_type,
+                            Job.priority,
                             Job.error,
                             Job.last_error,
                             Job.completed_at,
@@ -391,7 +388,9 @@ class Worker:
                             Job.next_attempt_at,
                             Job.attempt_count,
                             Job.max_attempts,
+                            Job.lease_owner,
                             Job.lease_expires_at,
+                            Job.fencing_token,
                             func.clock_timestamp().label("db_now"),
                         ).where(Job.id == job_id)
                     )
@@ -404,8 +403,7 @@ class Worker:
                         job_id,
                         message_id,
                     )
-                    await self._ack(message_id)
-                    await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                    await self._ack_and_cleanup(message_id, job_id, message_gen)
                     return
 
                 if existing.status == JobStatus.COMPLETED:
@@ -415,14 +413,12 @@ class Worker:
                         job_id,
                         message_id,
                     )
-                    await self._ack(message_id)
-                    await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                    await self._ack_and_cleanup(message_id, job_id, message_gen)
                     return
 
                 if existing.status == JobStatus.FAILED:
                     if existing.dead_lettered_at is not None:
-                        await self._ack(message_id)
-                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                        await self._ack_and_cleanup(message_id, job_id, message_gen)
                         return
 
                     if existing.attempt_count == 0 and existing.last_error is None:
@@ -432,11 +428,9 @@ class Worker:
                             job_id,
                             message_id,
                         )
-                        await self._ack(message_id)
-                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                        await self._ack_and_cleanup(message_id, job_id, message_gen)
                         return
 
-                    # Phase 5B failed job missing DLQ confirmation: complete idempotent DLQ publish.
                     dlq_ok = await self._publish_dlq_and_mark(
                         job_id=job_id,
                         delivery_generation=existing.delivery_generation,
@@ -447,8 +441,7 @@ class Worker:
                         failure_category="terminal",
                     )
                     if dlq_ok:
-                        await self._ack(message_id)
-                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                        await self._ack_and_cleanup(message_id, job_id, message_gen)
                     return
 
                 if message_gen < existing.delivery_generation:
@@ -463,15 +456,29 @@ class Worker:
                             existing.delivery_generation,
                             message_id,
                         )
-                        await self._ack(message_id)
-                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
-                    else:
+                        await self._ack_and_cleanup(message_id, job_id, message_gen)
+                        return
+
+                    # Repair incomplete retry handoff before acknowledging old message
+                    effective_sched = existing.next_attempt_at
+                    if existing.scheduled_at is not None and (
+                        effective_sched is None or existing.scheduled_at > effective_sched
+                    ):
+                        effective_sched = existing.scheduled_at
+                    try:
+                        await self.scheduling_queue.enqueue(
+                            job_id=job_id,
+                            priority=existing.priority,
+                            scheduled_at=effective_sched,
+                            delivery_generation=existing.delivery_generation,
+                        )
+                        await self._ack_and_cleanup(message_id, job_id, message_gen)
+                    except Exception:
                         logger.warning(
-                            "consumer=%s job_id=%s obsolete generation=%d but replacement gen=%d untracked; "
-                            "leaving message=%s unacknowledged for reconciliation",
+                            "consumer=%s job_id=%s failed to repair untracked gen=%d; "
+                            "leaving message=%s unacknowledged",
                             self.consumer_name,
                             job_id,
-                            message_gen,
                             existing.delivery_generation,
                             message_id,
                         )
@@ -496,20 +503,31 @@ class Worker:
                     )
                     if lease_valid:
                         logger.warning(
-                            "consumer=%s job_id=%s already running with valid lease; "
+                            "consumer=%s job_id=%s already running with valid lease (owner=%s); "
                             "leaving message=%s unacknowledged",
                             self.consumer_name,
                             job_id,
+                            existing.lease_owner,
                             message_id,
                         )
-                    else:
-                        logger.warning(
-                            "consumer=%s job_id=%s running with expired lease; "
-                            "leaving message=%s unacknowledged for recovery",
-                            self.consumer_name,
-                            job_id,
-                            message_id,
-                        )
+                        return
+
+                    # Expired lease -> invoke shared atomic recovery transition
+                    outcome = await recover_expired_lease(
+                        session_factory=self.session_factory,
+                        redis_client=self.redis,
+                        scheduling_queue=self.scheduling_queue,
+                        dlq=self.dlq,
+                        job_id=job_id,
+                        observed_generation=existing.delivery_generation,
+                        observed_lease_owner=existing.lease_owner,
+                        observed_fencing_token=existing.fencing_token,
+                        retry_base_delay=self.retry_base_delay,
+                        retry_max_delay=self.retry_max_delay,
+                        rng=self._rng,
+                    )
+                    if outcome in ("recovered_to_retry", "recovered_to_dlq"):
+                        await self._ack_and_cleanup(message_id, job_id, message_gen)
                     return
 
                 if existing.attempt_count >= existing.max_attempts:
@@ -669,8 +687,7 @@ class Worker:
                 )
                 return
 
-            await self._ack(message_id)
-            await self._clear_dispatch_marker(job_id, delivery_generation, message_id)
+            await self._ack_and_cleanup(message_id, job_id, delivery_generation)
             logger.info(
                 "consumer=%s job_id=%s gen=%d fencing_token=%d event=completed duration_ms=%.2f message=%s acknowledged",
                 self.consumer_name,
@@ -771,8 +788,7 @@ class Worker:
                 )
                 return
 
-            await self._ack(message_id)
-            await self._clear_dispatch_marker(job_id, delivery_generation, message_id)
+            await self._ack_and_cleanup(message_id, job_id, delivery_generation)
             logger.warning(
                 "consumer=%s job_id=%s attempt=%d/%d category=%s scheduled_retry_gen=%d delay_s=%.2f message=%s acknowledged",
                 self.consumer_name,
@@ -864,8 +880,7 @@ class Worker:
             )
             return
 
-        await self._ack(message_id)
-        await self._clear_dispatch_marker(job_id, delivery_generation, message_id)
+        await self._ack_and_cleanup(message_id, job_id, delivery_generation)
         logger.info(
             "consumer=%s job_id=%s gen=%d fencing_token=%d event=failed_and_dead_lettered duration_ms=%.2f message=%s acknowledged",
             self.consumer_name,
@@ -875,6 +890,54 @@ class Worker:
             duration_ms,
             message_id,
         )
+
+    async def reclaim_once(self, available_slots: int | None = None) -> int:
+        """Reclaim abandoned pending stream messages via XAUTOCLAIM within available capacity."""
+        self._reap_completed_tasks()
+        if available_slots is None:
+            available_slots = self.concurrency - len(self._active_tasks)
+        if available_slots <= 0:
+            return 0
+
+        count = min(available_slots, self.recovery_batch_size)
+        claimed_total = 0
+
+        for _ in range(5):
+            res = await self.redis.xautoclaim(
+                name=self.stream_name,
+                groupname=self.group_name,
+                consumername=self.consumer_name,
+                min_idle_time=self.recovery_min_idle_ms,
+                start_id=self._recovery_cursor,
+                count=count,
+            )
+            next_cursor = str(res[0])
+            claimed_messages = res[1]
+            deleted_ids = res[2] if len(res) > 2 else []
+
+            if deleted_ids:
+                logger.warning(
+                    "consumer=%s XAUTOCLAIM encountered deleted stream entries=%s; "
+                    "reconciliation will repair any missing PostgreSQL deliveries",
+                    self.consumer_name,
+                    deleted_ids,
+                )
+
+            self._recovery_cursor = next_cursor
+
+            if claimed_messages:
+                for msg_id, fields in claimed_messages:
+                    task = asyncio.create_task(
+                        self._run_message_with_semaphore(msg_id, fields)
+                    )
+                    self._active_tasks.add(task)
+                    claimed_total += 1
+                break
+
+            if self._recovery_cursor == "0-0":
+                break
+
+        return claimed_total
 
     async def run_once(self) -> int:
         """Read and process at most one message sequentially (test/helper method)."""
@@ -924,7 +987,7 @@ class Worker:
             self._reap_completed_tasks()
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Continuously consume and process jobs concurrently up to `concurrency`."""
+        """Continuously consume and process jobs concurrently with periodic XAUTOCLAIM."""
         await ensure_consumer_group(self.redis, self.stream_name, self.group_name)
         logger.info(
             "consumer=%s event=listening stream=%s group=%s concurrency=%d lease_s=%.1f heartbeat_s=%.1f",
@@ -937,6 +1000,12 @@ class Worker:
         )
 
         event = stop_event or asyncio.Event()
+        self._last_recovery_at = time.monotonic()
+        effective_block_ms = min(
+            self.block_ms,
+            max(50, int(self.recovery_interval_seconds * 1000)),
+        )
+
         try:
             while not event.is_set():
                 self._reap_completed_tasks()
@@ -955,13 +1024,28 @@ class Worker:
                     self._reap_completed_tasks()
                     continue
 
+                now_mono = time.monotonic()
+                if now_mono - self._last_recovery_at >= self.recovery_interval_seconds:
+                    self._last_recovery_at = now_mono
+                    try:
+                        reclaimed = await self.reclaim_once(available_slots=available_slots)
+                        if reclaimed > 0:
+                            available_slots -= reclaimed
+                            if available_slots <= 0:
+                                continue
+                    except Exception:
+                        logger.exception(
+                            "consumer=%s error during XAUTOCLAIM recovery",
+                            self.consumer_name,
+                        )
+
                 try:
                     entries = await self.redis.xreadgroup(
                         groupname=self.group_name,
                         consumername=self.consumer_name,
                         streams={self.stream_name: ">"},
                         count=available_slots,
-                        block=self.block_ms,
+                        block=effective_block_ms,
                     )
                 except asyncio.CancelledError:
                     logger.info("consumer=%s event=cancelled", self.consumer_name)

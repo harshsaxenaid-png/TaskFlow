@@ -10,7 +10,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 2. **Redis Task Queue and Worker Engine** *(Completed)*
 3. **Concurrency and Distributed Workers** *(Completed)*
 4. **Priority and Delayed Job Scheduling** *(Completed)*
-5. Fault Tolerance and Recovery *(5A–5B Completed; 5C–5D Pending)*
+5. Fault Tolerance and Recovery *(5A–5C Completed; 5D Pending)*
 6. Advanced Distributed API Rate Limiting
 7. Monitoring Dashboard
 8. Final Testing and Deployment
@@ -36,12 +36,14 @@ TaskFlow/
 ├── scheduler/
 │   ├── __init__.py
 │   ├── scheduler.py
-│   └── scheduling_queue.py
+│   ├── scheduling_queue.py
+│   └── reconciliation.py
 ├── workers/
 │   ├── __init__.py
 │   ├── worker.py
 │   ├── tasks.py
-│   └── retry_policy.py
+│   ├── retry_policy.py
+│   └── recovery.py
 ├── migrations/
 │   ├── env.py
 │   ├── script.py.mako
@@ -58,7 +60,9 @@ TaskFlow/
 │   ├── test_scheduler.py
 │   ├── test_execution_safety.py
 │   ├── test_retry_policy.py
-│   └── test_fault_tolerance.py
+│   ├── test_fault_tolerance.py
+│   ├── test_recovery.py
+│   └── test_reconciliation.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -142,7 +146,20 @@ TaskFlow/
   - `.venv/bin/pytest -q`: **64/64 tests passed in 12.72s**.
   - Docker verification: `flaky_task` recovered (`attempts=2`), `fail_task` terminal + DLQ (`attempts=1`, `dlq_at=True`), `slow_task` timed out + retried (`attempts=2`, `dlq_at=True`), `GET /api/v1/jobs/dlq` returned `total=4`.
 
-## Remaining Phase 5 Stages
+## Phase 5C Implementation Details (Crash Recovery and Reconciliation)
 
-- **5C**: Crash recovery (`XAUTOCLAIM` / expired leases) and PostgreSQL–Redis reconciliation.
+- **Shared Expired-Lease Recovery & Atomic Cleanup** (`workers/recovery.py`):
+  - `recover_expired_lease()` executes an atomic conditional SQL transition matching `id`, `status=running`, `delivery_generation`, `lease_owner`, `fencing_token`, and expired `lease_expires_at <= clock_timestamp()`. Retries reuse Full Jitter backoff without incrementing `attempt_count`; exhausted jobs transition to `failed` + idempotent DLQ.
+  - `ack_and_cleanup_marker()` atomically runs `XACK` and deletes `taskflow:scheduler:dispatched` only when `stream_id` matches the resolved message ID (never using `XACKDEL`).
+- **Abandoned Message Reclamation** (`workers/worker.py`):
+  - `Worker.reclaim_once()` periodically runs bounded `XAUTOCLAIM` (`WORKER_RECOVERY_INTERVAL_SECONDS=2`, `WORKER_RECOVERY_MIN_IDLE_MS=15000`, `WORKER_RECOVERY_BATCH_SIZE=20`), respecting free concurrency slots, advancing the cursor across empty/deleted-entry responses, and routing claimed messages through authoritative PostgreSQL state checks (never invalidating valid renewed leases).
+- **Bounded Keyset Reconciliation** (`scheduler/reconciliation.py`, `scheduler/scheduler.py`):
+  - `Reconciler.reconcile_once()` runs periodically (`RECONCILIATION_INTERVAL_SECONDS=5`, `RECONCILIATION_BATCH_SIZE=100`) with persistent `(created_at, id)` keyset cursors across pending delivery-path validation (including numeric stream ID + `XPENDING` liveliness checks vs `last-delivered-id`), expired-lease recovery, and Phase 5B+ DLQ repair.
+  - Recovers historical Phase 1 pending jobs safely; legacy lease-less running jobs are only recovered when explicitly enabled (`recover_legacy_leaseless`).
+- **Verification (5C)**:
+  - `.venv/bin/pytest -q`: **76/76 tests passed in 14.74s** (64 Phase 1–5B + 12 Phase 5C tests).
+  - Docker verification (`lease=4s`, `heartbeat=1s`): killed executing worker (`9ed4cf519e9b`), job `f5b9ca3f` recovered (`completed`, `attempt_count=2`, `delivery_generation=1`); healthy `5.5s` job completed without false retry (`attempt_count=1`, `delivery_generation=0`); unqueued DB-inserted job `633bde6c` reconciled and completed.
+
+## Remaining Phase 5 Stage
+
 - **5D**: API idempotency keys, full integration tests, and comprehensive README update.

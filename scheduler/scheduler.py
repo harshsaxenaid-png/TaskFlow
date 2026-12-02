@@ -7,6 +7,8 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import get_settings
+from app.db.session import engine
+from scheduler.reconciliation import Reconciler
 from scheduler.scheduling_queue import LagUnavailableError, SchedulingQueue
 from task_queue.redis_client import create_redis_client, ensure_consumer_group
 
@@ -20,17 +22,19 @@ logger = logging.getLogger("taskflow.scheduler")
 
 
 class Scheduler:
-    """Asynchronous priority and delayed job scheduler."""
+    """Asynchronous priority/delayed job scheduler with periodic reconciliation."""
 
     def __init__(
         self,
         redis_client: Redis,
         queue: SchedulingQueue | None = None,
+        reconciler: Reconciler | None = None,
         stream_name: str | None = None,
         group_name: str | None = None,
         poll_interval_ms: int | None = None,
         batch_size: int | None = None,
         max_stream_backlog: int | None = None,
+        reconciliation_interval_seconds: float | None = None,
         lag_warn_interval_seconds: float = 5.0,
     ) -> None:
         self.redis = redis_client
@@ -41,6 +45,10 @@ class Scheduler:
             stream_name=self.stream_name,
             group_name=self.group_name,
         )
+        self.reconciler = reconciler or Reconciler(
+            redis_client=redis_client,
+            scheduling_queue=self.queue,
+        )
         self.poll_interval_ms = (
             poll_interval_ms if poll_interval_ms is not None else settings.scheduler_poll_interval_ms
         )
@@ -50,10 +58,16 @@ class Scheduler:
             if max_stream_backlog is not None
             else settings.scheduler_max_stream_backlog
         )
+        self.reconciliation_interval_seconds = (
+            reconciliation_interval_seconds
+            if reconciliation_interval_seconds is not None
+            else settings.reconciliation_interval_seconds
+        )
         self.lag_warn_interval_seconds = lag_warn_interval_seconds
 
         self._lag_unavailable_since: float | None = None
         self._last_lag_warn_at: float = 0.0
+        self._last_reconciliation_at: float = 0.0
 
     def _handle_lag_unavailable(self, reason: str) -> None:
         now = time.monotonic()
@@ -108,7 +122,7 @@ class Scheduler:
             return promoted, 0
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Run scheduling cycles until stop_event is set."""
+        """Run scheduling and periodic reconciliation cycles until stop_event is set."""
         event = stop_event or asyncio.Event()
 
         while not event.is_set():
@@ -126,18 +140,25 @@ class Scheduler:
             return
 
         logger.info(
-            "Scheduler listening (stream='%s', group='%s', poll_ms=%d, batch=%d, max_backlog=%d)",
+            "Scheduler listening (stream='%s', group='%s', poll_ms=%d, batch=%d, max_backlog=%d, reconcile_s=%.1f)",
             self.stream_name,
             self.group_name,
             self.poll_interval_ms,
             self.batch_size,
             self.max_stream_backlog,
+            self.reconciliation_interval_seconds,
         )
 
         poll_seconds = self.poll_interval_ms / 1000.0
+        self._last_reconciliation_at = time.monotonic()
+
         while not event.is_set():
             try:
                 await self.run_cycle()
+                now_mono = time.monotonic()
+                if now_mono - self._last_reconciliation_at >= self.reconciliation_interval_seconds:
+                    self._last_reconciliation_at = now_mono
+                    await self.reconciler.reconcile_once()
             except asyncio.CancelledError:
                 logger.info("Scheduler cancelled; shutting down")
                 break
@@ -172,9 +193,9 @@ async def run_scheduler() -> None:
         await scheduler.run_forever(stop_event=stop_event)
     finally:
         await redis_client.aclose()
+        await engine.dispose()
         logger.info("Scheduler stopped cleanly")
 
 
 if __name__ == "__main__":
     asyncio.run(run_scheduler())
-

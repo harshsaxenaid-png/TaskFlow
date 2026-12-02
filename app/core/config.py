@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     worker_shutdown_grace_seconds: float = Field(default=10.0, gt=0)
     worker_lease_seconds: float = Field(default=15.0, gt=0)
     worker_heartbeat_seconds: float = Field(default=5.0, gt=0)
+    worker_recovery_interval_seconds: float = Field(default=2.0, gt=0)
+    worker_recovery_min_idle_ms: int = Field(default=15000, ge=1)
+    worker_recovery_batch_size: int = Field(default=20, ge=1)
 
     redis_scheduler_ready_key: str = "taskflow:scheduler:ready"
     redis_scheduler_delayed_key: str = "taskflow:scheduler:delayed"
@@ -39,6 +42,8 @@ class Settings(BaseSettings):
     scheduler_poll_interval_ms: int = Field(default=100, ge=1)
     scheduler_batch_size: int = Field(default=50, ge=1)
     scheduler_max_stream_backlog: int = Field(default=9, ge=1)
+    reconciliation_interval_seconds: float = Field(default=5.0, gt=0)
+    reconciliation_batch_size: int = Field(default=100, ge=1)
 
     retry_base_delay_seconds: float = Field(default=2.0, gt=0)
     retry_max_delay_seconds: float = Field(default=60.0, gt=0)
