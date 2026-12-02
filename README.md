@@ -59,9 +59,9 @@ Measured on `Apple M1` (8 cores, 8 GB RAM; Docker 8 CPUs / 3.83 GB RAM), Python 
 | **Worker Horizontal Scaling** | 60 × `generate_report(0.5s)`, `1×3` vs `2×3` vs `3×3` | `5.174` → `8.331` (**1.61×**) → `11.827` (**2.29×**) jobs/s | `11.60s` → `7.20s` → `5.07s` | `0 / 60` |
 | **API Read Scaling (`u=20`)** | 1 vs 2 vs 3 APIs via Nginx (`read_job`) | `172.8` → `313.2` (**1.81×**) → `294.2` req/s | `p95`: `300ms` → `22ms` → `49ms` | `0` |
 | **Token Bucket Lua (`c=50`)** | 1,000 direct Redis Lua decisions (accepted / saturated) | `11,007` / `13,328` decisions/s | `p95`: `4.49ms` / `3.89ms` (`136 B`/key) | `0` |
-| **Sliding Window Lua (`c=50`)** | 1,000 direct Redis Lua decisions (accepted / saturated) | `12,458` / `14,126` decisions/s | `p95`: `4.50ms` / `3.62ms` (`1,880 B`/50 entries) | `0` |
+| **Sliding Window Lua (`c=50`)** | 1,000 direct Redis Lua decisions (accepted / saturated) | `12,458` / `14,126` decisions/s | `p95`: `4.50ms` / `3.62ms` (`1,880 B`/50-entry ZSET + aux `seq`) | `0` |
 | **Worker Crash Recovery** | 2 workers (`c=3`), 18 jobs, `docker kill` 1 worker | `18/18` completed (`3/3` interrupted recovered) | `21.04s` kill-to-all-terminal | `0` lost jobs |
-| **Short Endurance (`300s`)** | 2 APIs, 2 workers, `u=15` 70/30 mixed | `74.79` req/s (`22,417` accepted) | `mean 23.2ms`, `p95 41.0ms` | `2 / 22,419` (`0.009%`) |
+| **Short Endurance (`300s`)** | 2 APIs, 2 workers, `u=15` 70/30 mixed | `74.79` req/s (`22,417 / 22,419` accepted) | `mean 23.2ms`, `p95 41.0ms`, `p99 410.0ms` | `2 / 22,419` (`0.009%`) |
 | **Redis Outage** | Bench Redis stopped during `POST`/`GET`, then restored | Fail-closed `503`, `0` leaked jobs | Resumed `201` → `completed` | `0` |
 
 ## F. Quick Start
