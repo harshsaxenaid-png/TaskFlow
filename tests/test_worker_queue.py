@@ -318,11 +318,12 @@ async def test_redis_publish_failure_returns_503_and_retains_db_record(
     db_session: AsyncSession,
     monkeypatch,
 ) -> None:
-    async def failing_evalsha(*args, **kwargs):
-        raise RedisError("Simulated Redis outage")
+    from task_queue.producer import JobQueueError
 
-    monkeypatch.setattr(redis_client, "evalsha", failing_evalsha)
-    monkeypatch.setattr(redis_client, "eval", failing_evalsha)
+    async def failing_publish(client, job_id, **kwargs):
+        raise JobQueueError(job_id=job_id, message=f"Job {job_id} was saved but failed to schedule in Redis")
+
+    monkeypatch.setattr("app.services.job_service.publish_job", failing_publish)
 
     resp = await client.post(
         "/api/v1/jobs",

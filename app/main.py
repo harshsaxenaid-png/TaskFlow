@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.jobs import router as jobs_router
 from app.core.config import get_settings
 from app.db.session import engine, get_db
+from rate_limiter.middleware import RateLimitMiddleware
 from task_queue.redis_client import close_redis_client, get_redis_client
 
 settings = get_settings()
@@ -37,6 +38,7 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+app.add_middleware(RateLimitMiddleware)
 
 
 @app.exception_handler(Exception)

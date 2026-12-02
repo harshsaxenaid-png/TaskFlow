@@ -1,6 +1,16 @@
 from functools import lru_cache
+from typing import Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from rate_limiter.policies import (
+    MAX_BUCKET_CAPACITY,
+    MAX_REFILL_PER_SECOND,
+    MAX_WINDOW_LIMIT,
+    MAX_WINDOW_SECONDS,
+    RateLimitPolicy,
+    parse_api_key_policies,
+)
 
 
 class Settings(BaseSettings):
@@ -50,6 +60,15 @@ class Settings(BaseSettings):
     default_max_attempts: int = Field(default=3, ge=1, le=20)
     default_execution_timeout_seconds: float = Field(default=30.0, gt=0, le=3600)
 
+    rate_limit_enabled: bool = True
+    rate_limit_default_algorithm: Literal["token_bucket", "sliding_window"] = "token_bucket"
+    rate_limit_bucket_capacity: int = Field(default=30, ge=1, le=MAX_BUCKET_CAPACITY)
+    rate_limit_refill_per_second: int = Field(default=10, ge=1, le=MAX_REFILL_PER_SECOND)
+    rate_limit_window_limit: int = Field(default=100, ge=1, le=MAX_WINDOW_LIMIT)
+    rate_limit_window_seconds: int = Field(default=60, ge=1, le=MAX_WINDOW_SECONDS)
+    rate_limit_redis_timeout_ms: int = Field(default=500, ge=10, le=30000)
+    rate_limit_api_keys_json: str = "{}"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -66,6 +85,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 "retry_max_delay_seconds must be >= retry_base_delay_seconds"
             )
+        default_policy = RateLimitPolicy(
+            algorithm=self.rate_limit_default_algorithm,
+            capacity=self.rate_limit_bucket_capacity,
+            refill_per_second=self.rate_limit_refill_per_second,
+            window_limit=self.rate_limit_window_limit,
+            window_seconds=self.rate_limit_window_seconds,
+        )
+        parse_api_key_policies(self.rate_limit_api_keys_json, default_policy)
         return self
 
 

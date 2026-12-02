@@ -248,22 +248,19 @@ async def test_replay_after_redis_failure_repairs_and_preserves_retry_generation
     headers = {"Idempotency-Key": "redis-fail-then-replay"}
     body = {"task_type": "echo", "payload": {"repair": True}}
 
-    orig_evalsha = redis_client.evalsha
-    orig_eval = redis_client.eval
+    from task_queue.producer import JobQueueError, publish_job as real_publish_job
 
-    async def failing_eval(*args, **kwargs):
-        raise RedisError("Simulated Redis outage")
+    async def failing_publish(client, job_id, **kwargs):
+        raise JobQueueError(job_id=job_id, message=f"Job {job_id} was saved but failed to schedule in Redis")
 
-    monkeypatch.setattr(redis_client, "evalsha", failing_eval)
-    monkeypatch.setattr(redis_client, "eval", failing_eval)
+    monkeypatch.setattr("app.services.job_service.publish_job", failing_publish)
 
     r_fail = await client.post("/api/v1/jobs", json=body, headers=headers)
     assert r_fail.status_code == 503
     job_id = r_fail.json()["job_id"]
 
     # Restore Redis and replay -> repairs delivery path and returns 200 with original job_id
-    monkeypatch.setattr(redis_client, "evalsha", orig_evalsha)
-    monkeypatch.setattr(redis_client, "eval", orig_eval)
+    monkeypatch.setattr("app.services.job_service.publish_job", real_publish_job)
 
     r_ok = await client.post("/api/v1/jobs", json=body, headers=headers)
     assert r_ok.status_code == 200
@@ -289,3 +286,4 @@ async def test_replay_after_redis_failure_repairs_and_preserves_retry_generation
         settings.redis_scheduler_membership_key,
         make_delivery_key(job_id, 0),
     )
+

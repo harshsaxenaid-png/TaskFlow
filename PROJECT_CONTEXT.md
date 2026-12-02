@@ -11,7 +11,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 3. **Concurrency and Distributed Workers** *(Completed)*
 4. **Priority and Delayed Job Scheduling** *(Completed)*
 5. **Fault Tolerance and Recovery** *(Completed: 5A–5D)*
-6. Advanced Distributed API Rate Limiting
+6. Advanced Distributed API Rate Limiting *(6A Completed; 6B Pending)*
 7. Monitoring Dashboard
 8. Final Testing and Deployment
 
@@ -39,11 +39,15 @@ TaskFlow/
 │   ├── scheduling_queue.py
 │   └── reconciliation.py
 ├── workers/
+│   └── ...
+├── rate_limiter/
 │   ├── __init__.py
-│   ├── worker.py
-│   ├── tasks.py
-│   ├── retry_policy.py
-│   └── recovery.py
+│   ├── limiter.py
+│   ├── middleware.py
+│   ├── policies.py
+│   └── scripts/
+│       ├── token_bucket.lua
+│       └── sliding_window.lua
 ├── migrations/
 │   ├── env.py
 │   ├── script.py.mako
@@ -63,7 +67,8 @@ TaskFlow/
 │   ├── test_fault_tolerance.py
 │   ├── test_recovery.py
 │   ├── test_reconciliation.py
-│   └── test_idempotency.py
+│   ├── test_idempotency.py
+│   └── test_rate_limiter.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -174,8 +179,25 @@ TaskFlow/
   - `.venv/bin/pytest -q`: **82/82 tests passed in 15.43s**.
   - Docker verification: 5 concurrent identical `Idempotency-Key` requests returned `[200, 200, 200, 200, 201]` with 1 job ID (`attempt_count=1`), conflict returned `409`, completed replay returned `200` (`Idempotency-Replayed: true`), and unkeyed request returned `201` with a distinct ID.
 
-## Phase 6 Requirements (Advanced Distributed API Rate Limiting)
+## Phase 6A Implementation Details (Core Distributed API Rate Limiter)
 
-- Implement distributed API rate limiting (e.g., Redis-backed token bucket / sliding window) across API instances.
-- Add Nginx reverse proxy / load balancer and multi-instance FastAPI scaling in Docker Compose.
-- Add rate-limit headers (`X-RateLimit-*`, `Retry-After`) and `429 Too Many Requests` handling.
+- **Algorithms (`rate_limiter/scripts/token_bucket.lua`, `rate_limiter/scripts/sliding_window.lua`, `rate_limiter/limiter.py`)**:
+  - **Token Bucket (default)**: Fixed-point integer arithmetic (`1 token = 1,000,000` units), Redis `TIME` in microseconds, capped elapsed time, conservative backward-clock handling, `string.format("%.0f", ...)` exact serialization, upward-rounded `Retry-After`, and safe refill-time-based `EXPIRE`.
+  - **Sliding Window Log**: Redis Sorted Set scored by microsecond `TIME` with server-generated `<now_us>:<seq>` members, pruning `<= now - W`, oldest-entry `Retry-After`, and safe TTL.
+  - Bounded Redis metrics hash `taskflow:ratelimit:metrics` (`allowed_total`, `rejected_total`, per-algorithm counters).
+- **Policies & Client Identification (`rate_limiter/policies.py`, `app/core/config.py`)**:
+  - Validated `RATE_LIMIT_*` env settings + `RATE_LIMIT_API_KEYS_JSON` per-key policy overrides.
+  - `X-API-Key` hashed via SHA-256 (`key:<sha256>`) for Redis keys; anonymous traffic shares `anonymous`; unknown keys return `401`, malformed/duplicate keys return `422`.
+- **Middleware (`rate_limiter/middleware.py`, `app/main.py`)**:
+  - Pure ASGI middleware protecting `/api/v1/` (excluding `/health`, `/docs`, `/redoc`, `/openapi.json`, `OPTIONS`).
+  - Returns `429` (`Retry-After`, `Cache-Control: no-store`, `X-RateLimit-*`) when exceeded, and `503` fail-closed on Redis timeout/error.
+- **Verification (6A)**:
+  - `.venv/bin/pytest -q`: **89/89 tests passed in 18.38s** (82 existing + 7 Phase 6A tests).
+  - Docker HTTP verification: Token Bucket (`capacity=3, refill=2/s`) returned `[201,201,201,429,429,429]` (`jobs_created=3`) and refilled after `0.6s`; Sliding Window (`limit=3, window=2s`) returned `[200,200,200,429,429,429]` and admitted after `2.1s`; idempotent replay consumed quota (`rem1=1 -> rem2=0`) with `jobs_created=1`.
+
+## Phase 6B Requirements
+
+- Multiple FastAPI replicas behind Nginx reverse proxy in Docker Compose.
+- Shared distributed rate-limit verification across API replicas.
+- Configurable maximum queue capacity protection.
+- Comprehensive Phase 6 README documentation.

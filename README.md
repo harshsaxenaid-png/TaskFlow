@@ -92,3 +92,20 @@ docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 ```bash
 .venv/bin/pytest -q
 ```
+
+## Rate Limiting Configuration (Phase 6A)
+
+Protected `/api/v1/` routes enforce distributed Redis rate limiting (fail-closed `503` on Redis failure; `429` with `Retry-After`, `Cache-Control: no-store`, and `X-RateLimit-*` headers when exceeded):
+
+```env
+RATE_LIMIT_ENABLED=true
+RATE_LIMIT_DEFAULT_ALGORITHM=token_bucket
+RATE_LIMIT_BUCKET_CAPACITY=30
+RATE_LIMIT_REFILL_PER_SECOND=10
+RATE_LIMIT_WINDOW_LIMIT=100
+RATE_LIMIT_WINDOW_SECONDS=60
+RATE_LIMIT_REDIS_TIMEOUT_MS=500
+RATE_LIMIT_API_KEYS_JSON={"demo-key":{"algorithm":"sliding_window","window_limit":20,"window_seconds":60}}
+```
+
+*(Changing algorithm or policy versions may reset limiter state; all API instances must share consistent policy configuration.)*
