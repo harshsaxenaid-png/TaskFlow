@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import get_settings
 from app.db.session import Base, get_db
 from app.main import app
-from app.models.job import Job  # noqa: F401
+from app.models.job import AdmissionControl, Job  # noqa: F401
 from task_queue.redis_client import create_redis_client, get_redis_client
 
 settings = get_settings()
@@ -20,6 +20,11 @@ async def db_engine():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(
+            lambda sync_conn: sync_conn.execute(
+                AdmissionControl.__table__.insert().values(id=1)
+            )
+        )
     yield engine
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

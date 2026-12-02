@@ -72,13 +72,19 @@ docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 
 ## Verification Summary
 
-- **Pytest**: `.venv/bin/pytest -q` passed **82/82 tests in 15.43s** across all Phases 1–5D.
+- **Pytest**: `.venv/bin/pytest -q` passed **96/96 tests in 20.84s** across all Phases 1–6B.
 - **Preliminary Concurrency & Backlog Experiments** *(not comprehensive benchmarks)*:
   - Phase 3 (6 × 0.5s): 1 worker `concurrency=1` → `3.294s` (`max_concurrent=1`); `concurrency=3` → `1.235s` (`max_concurrent=3`); 3 workers × `concurrency=3` (18 jobs) → `1.272s` (`max_concurrent=9`).
   - Phase 4 (3 workers × `concurrency=3`, 18 × 0.5s): `backlog=3` → `1.420s` (`12.68 jobs/s`); `backlog=9` → `1.219s` (`14.76 jobs/s`).
 - **Phase 5 Docker Verification**:
   - 5C: Forced worker kill (`docker kill`) recovered expired lease (`completed`, `attempt_count=2`, `delivery_generation=1`); healthy `5.5s` job > `4s` lease completed without false retry (`attempt_count=1`); unqueued DB job reconciled and completed.
   - 5D: 5 concurrent identical requests with `Idempotency-Key` returned `[201, 200, 200, 200, 200]` with 1 unique job ID (`attempt_count=1`); conflicting reuse returned `409`; replay returned `200` + `Idempotency-Replayed: true`.
+- **Phase 6B Distributed Docker Verification (`--scale api=3` behind Nginx)**:
+  - **Exp A (Load Balancing & Scaling)**: Round Robin across 3 unique `X-Instance-ID`s on `/health` and `/api/v1/jobs`, `/docs` returned `200`, scaling `api=2` then `api=3` converged after DNS refresh with zero 5xx errors.
+  - **Exp B (Shared Token Bucket)**: `capacity=5, refill_per_second=1` across 3 replicas: 10 concurrent requests → `5 × 201`, `5 × 429` (`Retry-After: 1`) across all 3 replicas; `201` after `2.2s` refill.
+  - **Exp C (Shared Sliding Window Log)**: `window_limit=4, window_seconds=3` across 3 replicas: 8 concurrent requests → `4 × 201`, `4 × 429` (`Retry-After: 3`) across all 3 replicas; 4 × `201` after `3.5s` window expiry.
+  - **Exp D (Atomic Queue Capacity)**: With `worker` stopped and `MAX_OUTSTANDING_JOBS=3`, 6 concurrent submissions across 3 replicas → `3 × 201`, `3 × 503` (`code=queue_full`, `Retry-After: 2`, `Cache-Control: no-store`); resumed admitting `201` after `worker` drained queue.
+  - **Exp E (Idempotency at Full Capacity)**: While at `3/3` capacity, equivalent `Idempotency-Key` replay returned `200` (`Idempotency-Replayed: true`) and conflicting reuse returned `409`.
 
 ## Known Limitations
 
@@ -86,6 +92,11 @@ docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 - **Eventual consistency**: PostgreSQL–Redis inconsistencies from mid-flight failures are repaired asynchronously by reconciliation.
 - **Cooperative timeouts**: `asyncio.timeout()` applies to cooperative async handlers, not blocking/CPU-bound Python code.
 - **Retention**: Historical stream entries, `taskflow:jobs:dlq:published` markers, and `idempotency_key` reservations are retained without automatic trimming/expiration.
+- **Phase 6B Trade-offs**:
+  - *Admission serialization*: `SELECT ... FOR UPDATE` on the singleton `admission_control` row serializes new job admissions across API replicas; under heavy submission bursts, requests wait up to `ADMISSION_LOCK_TIMEOUT_MS`.
+  - *Non-O(1) capacity check*: Counting `pending` and `running` rows inside the admission transaction is authoritative (self-healing with reconciliation/worker updates) rather than an O(1) cached counter.
+  - *Single infrastructure nodes & Redis rate-limit state*: PostgreSQL, Redis, and Nginx remain single containers in local Compose; Redis rate-limit state loss resets active windows/buckets.
+  - *DNS convergence*: Nginx resolves `api:8000` with `valid=5s`, so scaling replicas down/up may take up to ~5s to converge.
 
 ## Testing
 
@@ -93,9 +104,15 @@ docker exec taskflow_redis redis-cli XRANGE taskflow:jobs:dlq - +
 .venv/bin/pytest -q
 ```
 
-## Rate Limiting Configuration (Phase 6A)
+## Rate Limiting & Admission Control (Phase 6)
 
-Protected `/api/v1/` routes enforce distributed Redis rate limiting (fail-closed `503` on Redis failure; `429` with `Retry-After`, `Cache-Control: no-store`, and `X-RateLimit-*` headers when exceeded):
+Protected `/api/v1/` routes enforce distributed Redis rate limiting (fail-closed `503` on Redis failure; `429` with `Retry-After`, `Cache-Control: no-store`, and `X-RateLimit-*` headers when exceeded) before database admission control.
+
+New job submissions (`POST /api/v1/jobs`) enforce atomic maximum outstanding-job capacity (`pending` + `running` < `MAX_OUTSTANDING_JOBS`), returning `503` (`code="queue_full"`, `Retry-After`, `Cache-Control: no-store`) when full. Idempotency replays (`200`) and conflicts (`409`) are resolved without consuming new capacity.
+
+```bash
+docker-compose up -d --build --scale api=3
+```
 
 ```env
 RATE_LIMIT_ENABLED=true
@@ -106,6 +123,9 @@ RATE_LIMIT_WINDOW_LIMIT=100
 RATE_LIMIT_WINDOW_SECONDS=60
 RATE_LIMIT_REDIS_TIMEOUT_MS=500
 RATE_LIMIT_API_KEYS_JSON={"demo-key":{"algorithm":"sliding_window","window_limit":20,"window_seconds":60}}
+MAX_OUTSTANDING_JOBS=1000
+QUEUE_FULL_RETRY_AFTER_SECONDS=2
+ADMISSION_LOCK_TIMEOUT_MS=2000
 ```
 
 *(Changing algorithm or policy versions may reset limiter state; all API instances must share consistent policy configuration.)*

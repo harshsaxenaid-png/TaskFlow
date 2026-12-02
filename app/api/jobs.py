@@ -16,6 +16,7 @@ from app.schemas.job import (
     JobResponse,
     JobStatusResponse,
 )
+from app.services.admission_control import AdmissionTimeoutError, QueueFullError
 from app.services.idempotency import InvalidIdempotencyKeyError, validate_idempotency_key
 from app.services.job_service import IdempotencyConflictError, JobService
 from task_queue.producer import JobQueueError
@@ -73,6 +74,26 @@ async def create_job(
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": str(exc)},
+        )
+    except QueueFullError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "code": "queue_full",
+                "detail": str(exc),
+                "max_outstanding_jobs": exc.max_outstanding_jobs,
+                "outstanding_jobs": exc.current_outstanding,
+            },
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "Cache-Control": "no-store",
+            },
+        )
+    except AdmissionTimeoutError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"code": "admission_unavailable", "detail": str(exc)},
+            headers={"Cache-Control": "no-store"},
         )
     except JobQueueError as exc:
         return JSONResponse(

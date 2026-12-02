@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     rate_limit_redis_timeout_ms: int = Field(default=500, ge=10, le=30000)
     rate_limit_api_keys_json: str = "{}"
 
+    max_outstanding_jobs: int = Field(default=1000, ge=1, le=10_000_000)
+    queue_full_retry_after_seconds: int = Field(default=2, ge=1, le=3600)
+    admission_lock_timeout_ms: int = Field(default=2000, ge=50, le=60_000)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

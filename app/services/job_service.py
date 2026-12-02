@@ -4,12 +4,12 @@ import uuid
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.job import Job, JobStatus
 from app.schemas.job import JobCreate
+from app.services.admission_control import admit_new_job
 from app.services.idempotency import compute_request_fingerprint
 from scheduler.reconciliation import Reconciler
 from task_queue.producer import JobQueueError, publish_job
@@ -63,7 +63,7 @@ class JobService:
         redis_client: Redis,
         idempotency_key: str | None = None,
     ) -> tuple[Job, bool]:
-        """Create a new job or return an existing idempotent job.
+        """Create a new job (with admission control) or return an existing idempotent job.
 
         Returns (job, is_replay).
         """
@@ -89,54 +89,19 @@ class JobService:
             execution_timeout_seconds=execution_timeout_seconds,
         )
 
-        if idempotency_key is None:
-            job = Job(
-                task_type=job_in.task_type,
-                payload=job_in.payload,
-                priority=job_in.priority,
-                scheduled_at=job_in.scheduled_at,
-                max_attempts=max_attempts,
-                execution_timeout_seconds=execution_timeout_seconds,
-                status=JobStatus.PENDING,
-            )
-            db.add(job)
-            await db.commit()
-            await db.refresh(job)
-
-            await publish_job(
-                redis_client,
-                job.id,
-                priority=job.priority,
-                scheduled_at=job.scheduled_at,
-                delivery_generation=job.delivery_generation,
-            )
-            return job, False
-
-        # Atomic PostgreSQL insertion using ON CONFLICT DO NOTHING
-        new_id = uuid.uuid4()
-        stmt = (
-            pg_insert(Job)
-            .values(
-                id=new_id,
-                task_type=job_in.task_type,
-                payload=job_in.payload,
-                priority=job_in.priority,
-                scheduled_at=job_in.scheduled_at,
-                max_attempts=max_attempts,
-                execution_timeout_seconds=execution_timeout_seconds,
-                status=JobStatus.PENDING,
-                idempotency_key=idempotency_key,
-                request_fingerprint=fingerprint,
-            )
-            .on_conflict_do_nothing(index_elements=["idempotency_key"])
-            .returning(Job.id)
+        job, is_existing = await admit_new_job(
+            db,
+            job_in,
+            max_attempts=max_attempts,
+            execution_timeout_seconds=execution_timeout_seconds,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint if idempotency_key is not None else None,
+            max_outstanding_jobs=settings.max_outstanding_jobs,
+            lock_timeout_ms=settings.admission_lock_timeout_ms,
+            retry_after_seconds=settings.queue_full_retry_after_seconds,
         )
-        inserted_id = (await db.execute(stmt)).scalar_one_or_none()
-        await db.commit()
 
-        if inserted_id is not None:
-            job = await JobService.get_job(db, inserted_id)
-            assert job is not None
+        if not is_existing:
             await publish_job(
                 redis_client,
                 job.id,
@@ -146,54 +111,46 @@ class JobService:
             )
             return job, False
 
-        # Conflict: read authoritative existing record under READ COMMITTED
-        existing = (
-            await db.execute(select(Job).where(Job.idempotency_key == idempotency_key))
-        ).scalar_one_or_none()
-        if existing is None:
-            raise RuntimeError("Idempotency conflict detected but existing record not found")
+        # Existing idempotent record
+        if not JobService._fingerprints_match(job_in, job, fingerprint):
+            raise IdempotencyConflictError(job.id)
 
-        if not JobService._fingerprints_match(job_in, existing, fingerprint):
-            raise IdempotencyConflictError(existing.id)
+        if job.status != JobStatus.PENDING:
+            return job, True
 
-        # Replay of running or terminal job: return without re-enqueueing
-        if existing.status != JobStatus.PENDING:
-            return existing, True
-
-        # Replay of pending job: ensure authoritative generation has a valid delivery path
         try:
             reconciler = Reconciler(redis_client=redis_client)
             has_path = await reconciler.has_valid_delivery_path(
-                existing.id,
-                existing.delivery_generation,
+                job.id,
+                job.delivery_generation,
             )
             if not has_path:
-                effective_sched = existing.next_attempt_at
-                if existing.scheduled_at is not None and (
-                    effective_sched is None or existing.scheduled_at > effective_sched
+                effective_sched = job.next_attempt_at
+                if job.scheduled_at is not None and (
+                    effective_sched is None or job.scheduled_at > effective_sched
                 ):
-                    effective_sched = existing.scheduled_at
+                    effective_sched = job.scheduled_at
                 await publish_job(
                     redis_client,
-                    existing.id,
-                    priority=existing.priority,
+                    job.id,
+                    priority=job.priority,
                     scheduled_at=effective_sched,
-                    delivery_generation=existing.delivery_generation,
+                    delivery_generation=job.delivery_generation,
                 )
         except JobQueueError:
             raise
         except (RedisError, OSError) as exc:
             logger.error(
                 "Failed to verify/repair delivery path on idempotent replay for job %s: %s",
-                existing.id,
+                job.id,
                 exc,
             )
             raise JobQueueError(
-                job_id=existing.id,
-                message=f"Job {existing.id} exists but its queue delivery could not be confirmed",
+                job_id=job.id,
+                message=f"Job {job.id} exists but its queue delivery could not be confirmed",
             ) from exc
 
-        return existing, True
+        return job, True
 
     @staticmethod
     async def get_job(db: AsyncSession, job_id: uuid.UUID) -> Job | None:

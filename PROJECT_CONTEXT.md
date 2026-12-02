@@ -11,7 +11,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 3. **Concurrency and Distributed Workers** *(Completed)*
 4. **Priority and Delayed Job Scheduling** *(Completed)*
 5. **Fault Tolerance and Recovery** *(Completed: 5A–5D)*
-6. Advanced Distributed API Rate Limiting *(6A Completed; 6B Pending)*
+6. Advanced Distributed API Rate Limiting & Admission Control *(Completed)*
 7. Monitoring Dashboard
 8. Final Testing and Deployment
 
@@ -195,9 +195,23 @@ TaskFlow/
   - `.venv/bin/pytest -q`: **89/89 tests passed in 18.38s** (82 existing + 7 Phase 6A tests).
   - Docker HTTP verification: Token Bucket (`capacity=3, refill=2/s`) returned `[201,201,201,429,429,429]` (`jobs_created=3`) and refilled after `0.6s`; Sliding Window (`limit=3, window=2s`) returned `[200,200,200,429,429,429]` and admitted after `2.1s`; idempotent replay consumed quota (`rem1=1 -> rem2=0`) with `jobs_created=1`.
 
-## Phase 6B Requirements
+## Phase 6B Implementation Details (Distributed API Scaling and Queue Capacity)
 
-- Multiple FastAPI replicas behind Nginx reverse proxy in Docker Compose.
-- Shared distributed rate-limit verification across API replicas.
-- Configurable maximum queue capacity protection.
-- Comprehensive Phase 6 README documentation.
+- **Distributed API & Load Balancing**:
+  - `docker-compose.yml`: Removed fixed `container_name` and host `ports` on `api` to support `--scale api=N`; added one-shot `migrate` service (`alembic upgrade head`, `restart: "no"`) gated by `db: service_healthy`, with `api`, `scheduler`, and `worker` depending on `migrate: service_completed_successfully`.
+  - `nginx/nginx.conf`: Nginx `1.27.3-alpine` Round Robin reverse proxy on `127.0.0.1:8000:8000` with `resolver 127.0.0.11 valid=5s ipv6=off`, `zone taskflow_api 64k`, `server api:8000 resolve`, `proxy_next_upstream off`, and `proxy_cache off`, preserving `X-API-Key` and `Idempotency-Key`.
+  - `app/main.py`: `InstanceHeaderMiddleware` sets `X-Instance-ID` (`<hostname>-<pid>`) on all HTTP responses.
+- **Atomic Maximum Queue Capacity & Admission Control**:
+  - `app/models/job.py` & `migrations/versions/0004_add_admission_control_table.py`: Added singleton `AdmissionControl` row (`id=1`).
+  - `app/services/admission_control.py`: Implemented `admit_new_job()`, `get_queue_capacity_snapshot()`, `QueueFullError`, and `AdmissionTimeoutError`. Uses a fast-path idempotency check, then `SET LOCAL lock_timeout` (`ADMISSION_LOCK_TIMEOUT_MS`), `SELECT ... FOR UPDATE` on `admission_control.id=1`, inside-lock idempotency recheck (`db.expunge(existing)` before `db.rollback()`), authoritative count of `pending` + `running` jobs against `MAX_OUTSTANDING_JOBS`, and atomic insert/commit.
+  - `app/api/jobs.py` & `app/services/job_service.py`: Returns HTTP `503` (`code="queue_full"`, `Retry-After`, `Cache-Control: no-store`) when full, and `503` (`code="admission_unavailable"`) on lock timeout; idempotency replays (`200`) and conflicts (`409`) bypass capacity consumption. Rate limiting executes before admission control.
+- **Phase 6A Edge Cases Verified**:
+  - Sliding Window `seq` key inherits `EXPIRE` TTL via Lua (`window_seconds + 5`).
+  - `redis-py` 5.2.1 `Redis.from_url(...)` defaults to `retry=None`, `retry_on_timeout=None`, `retry_on_error=None`, preventing automatic retries on uncertain Lua executions.
+- **Verification**:
+  - `96/96` pytest tests pass (`20.84s`), including `tests/test_admission_control.py` (7 tests) and `tests/test_idempotency.py` (6 tests).
+  - Real distributed Docker Experiments A–E passed across `--scale api=3` behind Nginx.
+
+## Phase 7 Requirements (Next)
+
+- Monitoring, metrics, and observability dashboard (not yet started).

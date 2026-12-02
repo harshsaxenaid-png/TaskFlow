@@ -1,4 +1,6 @@
 import logging
+import os
+import socket
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, status
@@ -6,6 +8,8 @@ from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.jobs import router as jobs_router
 from app.core.config import get_settings
@@ -20,6 +24,27 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger("taskflow")
+INSTANCE_ID = f"{socket.gethostname()}-{os.getpid()}"
+
+
+class InstanceHeaderMiddleware:
+    """Attach X-Instance-ID to HTTP responses for replica verification."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_instance_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Instance-ID"] = INSTANCE_ID
+            await send(message)
+
+        await self.app(scope, receive, send_with_instance_id)
 
 
 @asynccontextmanager
@@ -39,6 +64,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(InstanceHeaderMiddleware)
 
 
 @app.exception_handler(Exception)

@@ -147,3 +147,17 @@ class Job(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+
+
+class AdmissionControl(Base):
+    """Singleton lock row used to serialize authoritative job admission checks."""
+
+    __tablename__ = "admission_control"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+    )

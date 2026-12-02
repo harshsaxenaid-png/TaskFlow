@@ -32,14 +32,26 @@ services:
       retries: 10
       start_period: 5s
 
+  migrate:
+    build: .
+    container_name: taskflow_migrate
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-taskflow}:${POSTGRES_PASSWORD:-taskflow_password}@db:5432/${POSTGRES_DB:-taskflow}
+    command: alembic upgrade head
+    restart: "no"
+
   api:
     build: .
-    container_name: taskflow_api
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       APP_NAME: ${APP_NAME:-TaskFlow}
       APP_ENV: ${APP_ENV:-development}
@@ -63,15 +75,28 @@ services:
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
       RATE_LIMIT_REDIS_TIMEOUT_MS: ${RATE_LIMIT_REDIS_TIMEOUT_MS:-500}
       RATE_LIMIT_API_KEYS_JSON: ${RATE_LIMIT_API_KEYS_JSON:-{}}
-    ports:
-      - "8000:8000"
+      MAX_OUTSTANDING_JOBS: ${MAX_OUTSTANDING_JOBS:-1000}
+      QUEUE_FULL_RETRY_AFTER_SECONDS: ${QUEUE_FULL_RETRY_AFTER_SECONDS:-2}
+      ADMISSION_LOCK_TIMEOUT_MS: ${ADMISSION_LOCK_TIMEOUT_MS:-2000}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 5s
-    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  nginx:
+    image: nginx:1.27.3-alpine
+    container_name: taskflow_nginx
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    restart: unless-stopped
 
   scheduler:
     build: .
@@ -81,8 +106,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      api:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       APP_NAME: ${APP_NAME:-TaskFlow}
       APP_ENV: ${APP_ENV:-development}
@@ -117,8 +142,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      api:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       APP_NAME: ${APP_NAME:-TaskFlow}
       APP_ENV: ${APP_ENV:-development}
