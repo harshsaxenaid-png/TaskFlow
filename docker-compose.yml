@@ -56,7 +56,6 @@ services:
 
   worker:
     build: .
-    container_name: taskflow_worker
     depends_on:
       db:
         condition: service_healthy
@@ -71,8 +70,10 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-taskflow:jobs}
       REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-taskflow:workers}
-      REDIS_CONSUMER_NAME: ${REDIS_CONSUMER_NAME:-worker-1}
       WORKER_BLOCK_MS: ${WORKER_BLOCK_MS:-5000}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+      WORKER_SHUTDOWN_GRACE_SECONDS: ${WORKER_SHUTDOWN_GRACE_SECONDS:-10}
+    stop_grace_period: 15s
     command: sh -c "alembic upgrade head && python -m workers.worker"
 
 volumes:

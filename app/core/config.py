@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,7 +23,9 @@ class Settings(BaseSettings):
     redis_stream_name: str = "taskflow:jobs"
     redis_consumer_group: str = "taskflow:workers"
     redis_consumer_name: str = ""
-    worker_block_ms: int = 5000
+    worker_block_ms: int = Field(default=5000, ge=1)
+    worker_concurrency: int = Field(default=3, ge=1)
+    worker_shutdown_grace_seconds: float = Field(default=10.0, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=".env",

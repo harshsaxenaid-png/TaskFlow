@@ -8,7 +8,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 
 1. **Backend Foundation** *(Completed)*
 2. **Redis Task Queue and Worker Engine** *(Completed)*
-3. Concurrency and Distributed Workers
+3. **Concurrency and Distributed Workers** *(Completed)*
 4. Priority and Delayed Job Scheduling
 5. Fault Tolerance and Recovery
 6. Advanced Distributed API Rate Limiting
@@ -57,7 +57,8 @@ TaskFlow/
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_jobs.py
-│   └── test_worker_queue.py
+│   ├── test_worker_queue.py
+│   └── test_worker_concurrency.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -68,50 +69,40 @@ TaskFlow/
 └── README.md
 ```
 
-## Implemented Features
+## Phase 3 Implementation Details
 
-### Phase 1
-- FastAPI application, async SQLAlchemy 2.0 + `asyncpg`, `jobs` table + Alembic migration `0001_create_jobs_table`, REST CRUD/list/health endpoints, and Docker Compose for API + PostgreSQL.
+- **Bounded Concurrency** (`workers/worker.py`, `app/core/config.py`):
+  - Added `WORKER_CONCURRENCY` (validated `>= 1`, default `3`) and `WORKER_SHUTDOWN_GRACE_SECONDS` (validated `> 0`, default `10.0`).
+  - `Worker.run_forever` tracks active `asyncio.Task`s in `self._active_tasks` bounded by `self.concurrency` and an `asyncio.Semaphore`.
+  - `XREADGROUP` requests `count=available_slots` so the worker never prefetches more messages than free execution slots. When all slots are occupied, it waits for either a task completion or `stop_event`.
+- **Worker Identity & Structured Logging**:
+  - `default_consumer_name()` generates `worker-<hostname>-<pid>-<uuid8>` when `REDIS_CONSUMER_NAME` is unset, ensuring unique identities across Docker Compose replicas.
+  - Logs include `consumer`, `job_id`, lifecycle event, and `duration_ms`.
+- **Database Session & Atomic Job Acquisition**:
+  - Each concurrent task opens independent short-lived `AsyncSession` instances for acquisition and final persistence; no session is shared across tasks or held open during task execution.
+  - Atomic `UPDATE jobs SET status='running', started_at=..., updated_at=... WHERE id=:id AND status='pending' RETURNING task_type, payload` prevents duplicate execution.
+  - Terminal jobs (`completed`/`failed`) are acknowledged without re-execution; jobs already `running` on another worker are left unacknowledged and skipped.
+- **Graceful Shutdown**:
+  - On `SIGINT`/`SIGTERM`, the worker stops reading new messages, drains active tasks up to `WORKER_SHUTDOWN_GRACE_SECONDS`, cancels remaining tasks if the grace period expires without marking them `failed` and without calling `XACK`, then closes Redis and DB pools.
+  - `docker-compose.yml` removes `container_name` from `worker` to allow `--scale worker=N`, sets `stop_grace_period: 15s`, and leaves `REDIS_CONSUMER_NAME` unset.
 
-### Phase 2
-- **Redis Streams Integration** (`task_queue/redis_client.py`, `task_queue/producer.py`):
-  - `redis:7.4-alpine` with AOF persistence (`--appendonly yes`), `redis_data` volume, health check, and localhost-bound port `127.0.0.1:6379:6379`.
-  - Stream name: `taskflow:jobs` (`REDIS_STREAM_NAME`).
-  - Consumer group: `taskflow:workers` (`REDIS_CONSUMER_GROUP`), created idempotently with `XGROUP CREATE ... 0-0 MKSTREAM` (handling `BUSYGROUP` specifically).
-- **Producer** (`app/services/job_service.py`, `app/api/jobs.py`):
-  - Commits `pending` job to PostgreSQL first, then publishes `{"job_id": "<uuid>"}` via `XADD`.
-  - On Redis publication failure, retains the DB record, logs the failure with `job_id`, and returns HTTP `503` with `job_id`.
-- **Worker Engine & Task Handlers** (`workers/worker.py`, `workers/tasks.py`):
-  - Standalone `asyncio` worker using blocking `XREADGROUP` (`>`), processing one job at a time.
-  - Short-lived DB sessions: commits `running` + `started_at` before task execution, executes task outside any DB transaction, commits `completed`/`failed` + `result`/`error` + `completed_at`, and calls `XACK` only after the final DB commit succeeds.
-  - Task registry with `generate_report`, `echo`, and `fail_task`; unsupported task types fail cleanly.
-- **Health Endpoint** (`app/main.py`):
-  - `GET /health` checks both PostgreSQL and Redis connectivity.
+## Verification Results (Phase 3)
 
-## Job Lifecycle & Acknowledgement Strategy
-
-- Lifecycle: `pending → running → completed` or `failed`.
-- **At-least-once delivery**: Redis messages are acknowledged (`XACK`) only after the final PostgreSQL status commit succeeds. If final DB persistence fails, the message remains pending in Redis.
+- **Pytest**: `.venv/bin/pytest -v` passed **24/24 tests in 6.23s** (8 Phase 1 + 7 Phase 2 + 9 Phase 3 concurrency/shutdown tests).
+- **Docker Compose Experiments**:
+  - **Exp A** (1 worker, `WORKER_CONCURRENCY=1`, 6 jobs × 0.5s): `completed=6`, `elapsed_s=3.294`, `max_concurrent=1`.
+  - **Exp B** (1 worker, `WORKER_CONCURRENCY=3`, 6 jobs × 0.5s): `completed=6`, `elapsed_s=1.235`, `max_concurrent=3`.
+  - **Exp C** (3 workers, `WORKER_CONCURRENCY=3`, 18 jobs × 0.5s): `completed=18`, `elapsed_s=1.272`, `max_concurrent=9`; `XINFO CONSUMERS` showed 3 unique consumers and `XPENDING` = `0`.
+  - **Exp D** (3 workers, 3 ok + 1 `fail_task`, then scale down to 1): `completed=3`, `failed=1` (`RuntimeError: exp_d_failure`); scaled down to 1 worker and verified 2 additional jobs completed (`elapsed_s=0.649`), `XPENDING` = `0`.
 
 ## Known Limitations
 
-- **PostgreSQL–Redis consistency gap**: If PostgreSQL commit succeeds and Redis `XADD` fails, the job remains `pending` in PostgreSQL without being queued (API returns `503` with `job_id`). Automatic reconciliation will be added in Phase 5.
-- **Phase 1 historical jobs**: Jobs created in Phase 1 before Redis integration remain `pending` because they were never published to Redis Streams.
-- **Single-threaded worker**: Only one worker processing one job at a time is implemented; concurrency, retries, DLQ, and crash recovery of abandoned pending messages belong to Phases 3 and 5.
+- Interrupted jobs cancelled after shutdown grace expiry remain `running` in PostgreSQL and unacknowledged in Redis (recovery deferred to Phase 5).
+- `asyncio` concurrency applies to async I/O workloads, not CPU-bound Python parallelism.
+- PostgreSQL–Redis consistency gap on `XADD` failure and historical Phase 1 pending jobs remain un-reconciled until Phase 5.
 
-## Verification Results (Phase 2)
+## Phase 4 Requirements (Priority and Delayed Job Scheduling)
 
-- **Docker Compose**: All 4 services (`taskflow_db`, `taskflow_redis`, `taskflow_api`, `taskflow_worker`) built and running.
-- **End-to-End Verification**:
-  - `GET /health` → `200 OK` (`{"status":"healthy","database":"connected","redis":"connected"}`).
-  - Stopped `worker`, submitted `generate_report` (`5c1cefd7-2438-4418-b0ff-dbc4dd2de624`), confirmed `pending`; started `worker` and confirmed `completed` with result.
-  - Submitted `fail_task` (`786a7efc-aa6a-4b00-8b3f-e3f9f879a1f6`), confirmed `failed` with `RuntimeError: docker_fail_test`.
-  - Verified `XPENDING taskflow:jobs taskflow:workers` returned `0`.
-  - Restarted all containers (`docker-compose restart`) and confirmed job results persisted.
-- **Pytest**: `.venv/bin/pytest -v` passed **15/15 tests in 2.77s** (8 Phase 1 tests + 7 Phase 2 tests).
-
-## Next Phase Requirements (Phase 3: Concurrency and Distributed Workers)
-
-- Support concurrent task execution within a worker (bounded `asyncio` concurrency) and multiple worker instances/replicas.
-- Ensure safe coordination and locking/atomic state transitions across distributed workers.
-- Add concurrency and multi-worker integration tests.
+- Leverage the existing `priority` field (1–10) for priority-aware scheduling/dispatching.
+- Add support for delayed/scheduled job execution (`scheduled_at` via Alembic migration).
+- Implement scheduler loop/mechanism to promote due delayed jobs into Redis Streams.

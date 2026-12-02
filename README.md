@@ -1,100 +1,78 @@
 # TaskFlow
 
-TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 2 integrates Redis Streams and an independent asynchronous worker engine so submitted jobs execute in the background.
+TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 3 adds bounded `asyncio` concurrency per worker, atomic job acquisition, graceful shutdown, and horizontal worker scaling with Docker Compose.
 
 ## Architecture
 
 ```text
-Client → FastAPI → PostgreSQL (pending) → Redis Streams (XADD) → Worker (XREADGROUP) → Task Execution → PostgreSQL (completed/failed) → Redis (XACK)
+Client → FastAPI → PostgreSQL (pending) → Redis Streams (XADD)
+                                               │
+                 ┌─────────────────────────────┼─────────────────────────────┐
+                 ▼                             ▼                             ▼
+           Worker Replica 1              Worker Replica 2              Worker Replica N
+     (asyncio concurrency <= K)    (asyncio concurrency <= K)    (asyncio concurrency <= K)
+                 │                             │                             │
+                 └──────────────► PostgreSQL (completed/failed) ◄────────────┘
+                                               │
+                                         Redis (XACK)
 ```
 
 - **PostgreSQL** is the source of truth for job metadata, status, payloads, results, and errors.
-- **Redis Streams** (`taskflow:jobs`, consumer group `taskflow:workers`) delivers job IDs to the worker process.
-- **Worker** (`workers/worker.py`) consumes one job at a time using blocking `XREADGROUP`, updates `running` → `completed` / `failed`, and acknowledges messages with `XACK` only after the final database commit succeeds.
+- **Redis Streams** (`taskflow:jobs`, consumer group `taskflow:workers`) distributes messages across worker replicas.
+- **Concurrent Worker** (`workers/worker.py`) bounds active `asyncio` tasks with `WORKER_CONCURRENCY`, fetches at most `available_slots` messages via `XREADGROUP`, atomically transitions `pending → running`, and acknowledges messages only after the final DB commit succeeds.
 
-## Technology Stack
+## Configuration
 
-- Python 3.12
-- FastAPI
-- PostgreSQL 16 + SQLAlchemy 2.0 (async) + `asyncpg`
-- Redis 7.4 (AOF persistence) + `redis-py` (`redis.asyncio`)
-- Alembic
-- Docker Compose
-- Pytest & HTTPX
+Key worker environment variables (see `.env.example`):
 
-## Setup and Run
+- `WORKER_CONCURRENCY=3` — Maximum concurrent jobs per worker (positive integer; `1` preserves sequential execution).
+- `WORKER_BLOCK_MS=5000` — Finite blocking interval in milliseconds for `XREADGROUP`.
+- `WORKER_SHUTDOWN_GRACE_SECONDS=10` — Grace period for active jobs to finish on `SIGINT`/`SIGTERM` (Docker `stop_grace_period` is `15s`).
+- `REDIS_CONSUMER_NAME=` — Optional override; when unset, each worker generates a unique `worker-<hostname>-<pid>-<uuid8>` identity.
 
-### Docker Compose (Recommended)
+## Setup and Scaling
 
-1. Optionally copy `.env.example` to `.env` to customize settings:
-   ```bash
-   cp .env.example .env
-   ```
-2. Build and start all services (`db`, `redis`, `api`, `worker`):
-   ```bash
-   docker-compose up --build -d
-   ```
-3. Verify health and Swagger UI:
-   - Health check: `http://localhost:8000/health` (returns PostgreSQL and Redis status)
-   - Swagger UI: `http://localhost:8000/docs`
-
-### Independent Worker Control
-
-Stop or start the worker independently of the API:
+Start the default stack (1 API, 1 PostgreSQL, 1 Redis, 1 worker):
 
 ```bash
-docker-compose stop worker
-docker-compose start worker
+docker-compose up -d --build
 ```
 
-## Available API Endpoints
-
-- `POST /api/v1/jobs` — Submit a job (`201 Created`; returns `503` with `job_id` if Redis enqueueing fails)
-- `GET /api/v1/jobs/{job_id}` — Retrieve complete job details, including `result` or `error`
-- `GET /api/v1/jobs/{job_id}/status` — Retrieve job status and timestamps
-- `GET /api/v1/jobs` — List jobs with `limit`, `offset`, and optional `status` filter
-- `GET /health` — Check application, PostgreSQL, and Redis health
-
-## Demonstration Tasks
-
-1. **`generate_report`**:
-   ```bash
-   curl -X POST http://localhost:8000/api/v1/jobs \
-     -H "Content-Type: application/json" \
-     -d '{"task_type": "generate_report", "payload": {"report_id": 101}, "priority": 5}'
-   ```
-2. **`echo`**:
-   ```bash
-   curl -X POST http://localhost:8000/api/v1/jobs \
-     -H "Content-Type: application/json" \
-     -d '{"task_type": "echo", "payload": {"message": "hello"}, "priority": 5}'
-   ```
-3. **`fail_task`**:
-   ```bash
-   curl -X POST http://localhost:8000/api/v1/jobs \
-     -H "Content-Type: application/json" \
-     -d '{"task_type": "fail_task", "payload": {"message": "simulated failure"}}'
-   ```
-
-Inspect job status and results:
+Scale workers horizontally:
 
 ```bash
-curl http://localhost:8000/api/v1/jobs/<job_id>/status
-curl http://localhost:8000/api/v1/jobs/<job_id>
+docker-compose up -d --scale worker=3
+docker-compose ps
+docker-compose logs -f worker
+docker-compose up -d --scale worker=1
 ```
 
-## Redis Streams Verification
-
-Inspect pending messages and consumer group state:
+Inspect Redis consumer-group distribution:
 
 ```bash
+docker exec taskflow_redis redis-cli XINFO CONSUMERS taskflow:jobs taskflow:workers
 docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
-docker exec taskflow_redis redis-cli XINFO GROUPS taskflow:jobs
 ```
+
+## Preliminary Concurrency Experiment Results
+
+Measured using `generate_report` (`0.5s` async sleep per job):
+
+| Experiment | Workers | `WORKER_CONCURRENCY` | Jobs | Completed | Elapsed (s) | Max Observed Concurrent |
+| --- | --- | --- | --- | --- | --- | --- |
+| A — Sequential | 1 | 1 | 6 | 6 | 3.294 | 1 |
+| B — Single Worker Concurrent | 1 | 3 | 6 | 6 | 1.235 | 3 |
+| C — Distributed Workers | 3 | 3 | 18 | 18 | 1.272 | 9 |
+| D — Failure Isolation | 3 | 3 | 4 (3 ok + 1 fail) | 3 (+1 failed) | 0.670 | 3 |
+
+*Note: `asyncio` concurrency overlaps I/O-bound / `await`-based workloads; it does not provide parallel execution for CPU-bound Python code.*
+
+## Current Limitations
+
+- Interrupted jobs whose grace period expires during shutdown remain `running` in PostgreSQL and unacknowledged in Redis; recovery of abandoned jobs is deferred to Phase 5.
+- Retries, DLQ, priority scheduling, and rate limiting are deferred to Phases 4–6.
 
 ## Testing
-
-Ensure isolated test databases (`taskflow_test` in PostgreSQL and Redis DB `1`) are available, then run:
 
 ```bash
 .venv/bin/pytest -v

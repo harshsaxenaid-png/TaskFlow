@@ -11,7 +11,8 @@ class UnsupportedTaskError(ValueError):
 
 async def generate_report(payload: dict[str, Any]) -> dict[str, Any]:
     """Simulate asynchronous report generation."""
-    await asyncio.sleep(0.5)
+    duration = float(payload.get("duration", 0.5))
+    await asyncio.sleep(max(0.0, duration))
     report_id = payload.get("report_id")
     return {
         "report_id": report_id,
