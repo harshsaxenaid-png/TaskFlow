@@ -10,7 +10,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 2. **Redis Task Queue and Worker Engine** *(Completed)*
 3. **Concurrency and Distributed Workers** *(Completed)*
 4. **Priority and Delayed Job Scheduling** *(Completed)*
-5. Fault Tolerance and Recovery
+5. Fault Tolerance and Recovery *(5A Completed; 5B–5D Pending)*
 6. Advanced Distributed API Rate Limiting
 7. Monitoring Dashboard
 8. Final Testing and Deployment
@@ -45,14 +45,16 @@ TaskFlow/
 │   ├── script.py.mako
 │   └── versions/
 │       ├── 0001_create_jobs_table.py
-│       └── 0002_add_scheduled_at_to_jobs.py
+│       ├── 0002_add_scheduled_at_to_jobs.py
+│       └── 0003_phase5_execution_safety_fields.py
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_jobs.py
 │   ├── test_worker_queue.py
 │   ├── test_worker_concurrency.py
-│   └── test_scheduler.py
+│   ├── test_scheduler.py
+│   └── test_execution_safety.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -103,10 +105,25 @@ TaskFlow/
 - Duplicate protection applies only while queued in `ready`/`delayed`.
 - Retries, DLQ, worker crash recovery, execution timeouts, and PostgreSQL–Redis reconciliation remain deferred to Phase 5.
 
-## Phase 5 Requirements (Fault Tolerance and Recovery)
+## Phase 5A Implementation Details (Execution Safety Foundation)
 
-- Automatic retries with exponential backoff (reusing `delayed` scheduling queue).
-- Dead-letter queue (DLQ) for exhausted jobs.
-- Abandoned pending message recovery (`XAUTOCLAIM` / `XPENDING`) and execution timeouts.
-- PostgreSQL–Redis reconciliation for jobs stuck `pending` without a queue entry.
-- API idempotency keys.
+- **Database Migration** (`migrations/versions/0003_phase5_execution_safety_fields.py`):
+  - Added `attempt_count` (0), `max_attempts` (3), `execution_timeout_seconds` (30), `next_attempt_at`, `lease_owner`, `lease_expires_at`, `fencing_token` (0), `delivery_generation` (0), `idempotency_key` (unique), `request_fingerprint`, `last_error`, and `dead_lettered_at`, with check constraints and reconciliation/recovery indexes (`ix_jobs_status_created_at`, `ix_jobs_status_lease_expires_at`, `ix_jobs_status_sched_next`).
+- **Generation-Aware Scheduling & Dispatch Markers** (`scheduler/scheduling_queue.py`):
+  - Logical delivery identity: `<job_id>:<delivery_generation>` (default generation `0`, legacy messages without generation treated as `0`).
+  - Ready member: `<16-digit-seq>:<job_id>:<generation>`; Delayed member: `<job_id>:<generation>`; Membership field: `<job_id>:<generation>`.
+  - `taskflow:scheduler:dispatched` Hash records `{"stream_id", "job_id", "delivery_generation", "dispatched_ms"}` atomically inside `DISPATCH_READY_LUA`, preventing duplicate stream dispatch for the same generation; cleared by the worker only after safe final DB commit + `XACK`.
+- **Leases, Heartbeats, and Fencing** (`workers/worker.py`, `app/core/config.py`):
+  - `WORKER_LEASE_SECONDS=15`, `WORKER_HEARTBEAT_SECONDS=5` (validated `heartbeat * 2 <= lease`).
+  - Atomic `pending → running` acquisition checks `delivery_generation`, `attempt_count < max_attempts`, strict Redis-time `scheduled_at`/`next_attempt_at` eligibility, increments `attempt_count` and `fencing_token`, and sets `lease_owner` + `lease_expires_at` using PostgreSQL `clock_timestamp()`.
+  - Async heartbeat loop renews unexpired leases via short-lived sessions; ownership loss cancels task execution without persisting stale results or acknowledging Redis.
+  - Fenced finalization updates `result`/`error` and clears lease fields only if `status == running`, `delivery_generation`, `lease_owner`, `fencing_token`, and `lease_expires_at > clock_timestamp()` all match.
+- **Verification (5A)**:
+  - `.venv/bin/pytest -q`: **42/42 tests passed in 10.92s** (35 Phase 1–4 + 7 Phase 5A tests).
+  - Docker smoke test: `api`, `scheduler`, `worker` rebuilt; migration `0003` applied; `/health` healthy; job `efc1ef64-82fe-4f26-b5a7-0f883291c4eb` completed.
+
+## Remaining Phase 5 Stages
+
+- **5B**: Retries with exponential backoff, execution timeouts, and Dead Letter Queue.
+- **5C**: Crash recovery (`XAUTOCLAIM` / expired leases) and PostgreSQL–Redis reconciliation.
+- **5D**: API idempotency keys, full integration tests, and comprehensive README update.

@@ -9,12 +9,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal, engine
 from app.models.job import Job, JobStatus
+from scheduler.scheduling_queue import make_delivery_key
 from task_queue.redis_client import create_redis_client, ensure_consumer_group
 from workers.tasks import execute_task
 
@@ -35,7 +36,7 @@ def default_consumer_name() -> str:
 
 
 class Worker:
-    """Concurrent asynchronous Redis Streams worker."""
+    """Concurrent asynchronous Redis Streams worker with leases and fencing."""
 
     def __init__(
         self,
@@ -47,6 +48,9 @@ class Worker:
         block_ms: int | None = None,
         concurrency: int | None = None,
         shutdown_grace_seconds: float | None = None,
+        dispatched_key: str | None = None,
+        lease_seconds: float | None = None,
+        heartbeat_seconds: float | None = None,
     ) -> None:
         self.redis = redis_client
         self.session_factory = session_factory
@@ -62,11 +66,28 @@ class Worker:
             if shutdown_grace_seconds is not None
             else settings.worker_shutdown_grace_seconds
         )
+        self.dispatched_key = dispatched_key or settings.redis_scheduler_dispatched_key
+        self.lease_seconds = (
+            lease_seconds if lease_seconds is not None else settings.worker_lease_seconds
+        )
+        self.heartbeat_seconds = (
+            heartbeat_seconds
+            if heartbeat_seconds is not None
+            else settings.worker_heartbeat_seconds
+        )
+        if self.lease_seconds <= 0 or self.heartbeat_seconds <= 0:
+            raise ValueError("Lease and heartbeat intervals must be positive")
+        if self.heartbeat_seconds >= self.lease_seconds:
+            raise ValueError("heartbeat_seconds must be shorter than lease_seconds")
+
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._active_tasks: set[asyncio.Task[None]] = set()
 
     async def _ack(self, message_id: str) -> None:
         await self.redis.xack(self.stream_name, self.group_name, message_id)
+
+    async def _clear_dispatch_marker(self, job_id: uuid.UUID, generation: int) -> None:
+        await self.redis.hdel(self.dispatched_key, make_delivery_key(job_id, generation))
 
     async def _run_message_with_semaphore(self, message_id: str, fields: dict[str, Any]) -> None:
         async with self._semaphore:
@@ -87,8 +108,75 @@ class Worker:
                     exc_info=exc,
                 )
 
+    async def renew_lease(
+        self,
+        job_id: uuid.UUID,
+        delivery_generation: int,
+        fencing_token: int,
+    ) -> bool:
+        """Atomically renew an active unexpired lease using PostgreSQL server time."""
+        db_now = func.clock_timestamp()
+        new_expiry = db_now + func.make_interval(0, 0, 0, 0, 0, 0, float(self.lease_seconds))
+        async with self.session_factory() as session:
+            stmt = (
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status == JobStatus.RUNNING,
+                    Job.delivery_generation == delivery_generation,
+                    Job.lease_owner == self.consumer_name,
+                    Job.fencing_token == fencing_token,
+                    Job.lease_expires_at.is_not(None),
+                    Job.lease_expires_at > db_now,
+                )
+                .values(lease_expires_at=new_expiry, updated_at=db_now)
+                .returning(Job.id)
+            )
+            row = (await session.execute(stmt)).first()
+            await session.commit()
+            return row is not None
+
+    async def _heartbeat_loop(
+        self,
+        job_id: uuid.UUID,
+        delivery_generation: int,
+        fencing_token: int,
+        exec_task: asyncio.Task[dict[str, Any]],
+        ownership_lost: asyncio.Event,
+    ) -> None:
+        """Periodically renew the job's lease while execution is in progress."""
+        while not exec_task.done():
+            await asyncio.sleep(self.heartbeat_seconds)
+            if exec_task.done():
+                break
+            try:
+                renewed = await self.renew_lease(job_id, delivery_generation, fencing_token)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "consumer=%s job_id=%s fencing_token=%d heartbeat renewal failed",
+                    self.consumer_name,
+                    job_id,
+                    fencing_token,
+                )
+                ownership_lost.set()
+                exec_task.cancel()
+                return
+
+            if not renewed:
+                logger.warning(
+                    "consumer=%s job_id=%s fencing_token=%d lost lease ownership; cancelling execution",
+                    self.consumer_name,
+                    job_id,
+                    fencing_token,
+                )
+                ownership_lost.set()
+                exec_task.cancel()
+                return
+
     async def process_message(self, message_id: str, fields: dict[str, Any]) -> None:
-        """Process a single Redis Stream message with atomic DB acquisition."""
+        """Process a single Redis Stream message with leases, heartbeats, and fencing."""
         raw_job_id = fields.get("job_id")
         if not raw_job_id:
             logger.warning(
@@ -111,23 +199,54 @@ class Worker:
             await self._ack(message_id)
             return
 
-        # Short-lived session 1: atomically acquire pending job -> running using Redis server time.
+        raw_gen = fields.get("delivery_generation", "0")
+        try:
+            message_gen = int(raw_gen)
+            if message_gen < 0:
+                raise ValueError("negative generation")
+        except (TypeError, ValueError):
+            logger.warning(
+                "consumer=%s malformed message=%s invalid delivery_generation='%s'; acknowledging",
+                self.consumer_name,
+                message_id,
+                raw_gen,
+            )
+            await self._ack(message_id)
+            return
+
+        # Short-lived session 1: atomically acquire pending job -> running with lease.
         sec, usec = await self.redis.time()
         redis_now = datetime.fromtimestamp(sec + usec / 1_000_000, tz=timezone.utc)
         async with self.session_factory() as session:
-            now = datetime.now(timezone.utc)
+            db_now = func.clock_timestamp()
+            lease_expiry = db_now + func.make_interval(
+                0, 0, 0, 0, 0, 0, float(self.lease_seconds)
+            )
             acquire_stmt = (
                 update(Job)
                 .where(
                     Job.id == job_id,
                     Job.status == JobStatus.PENDING,
-                    or_(
-                        Job.scheduled_at.is_(None),
-                        Job.scheduled_at <= redis_now,
-                    ),
+                    Job.delivery_generation == message_gen,
+                    Job.attempt_count < Job.max_attempts,
+                    or_(Job.scheduled_at.is_(None), Job.scheduled_at <= redis_now),
+                    or_(Job.next_attempt_at.is_(None), Job.next_attempt_at <= redis_now),
                 )
-                .values(status=JobStatus.RUNNING, started_at=now, updated_at=now)
-                .returning(Job.task_type, Job.payload)
+                .values(
+                    status=JobStatus.RUNNING,
+                    attempt_count=Job.attempt_count + 1,
+                    fencing_token=Job.fencing_token + 1,
+                    lease_owner=self.consumer_name,
+                    lease_expires_at=lease_expiry,
+                    started_at=db_now,
+                    updated_at=db_now,
+                )
+                .returning(
+                    Job.task_type,
+                    Job.payload,
+                    Job.fencing_token,
+                    Job.delivery_generation,
+                )
             )
             row = (await session.execute(acquire_stmt)).first()
             await session.commit()
@@ -135,7 +254,16 @@ class Worker:
             if row is None:
                 existing = (
                     await session.execute(
-                        select(Job.status, Job.scheduled_at).where(Job.id == job_id)
+                        select(
+                            Job.status,
+                            Job.delivery_generation,
+                            Job.scheduled_at,
+                            Job.next_attempt_at,
+                            Job.attempt_count,
+                            Job.max_attempts,
+                            Job.lease_expires_at,
+                            func.clock_timestamp().label("db_now"),
+                        ).where(Job.id == job_id)
                     )
                 ).first()
 
@@ -147,58 +275,136 @@ class Worker:
                         message_id,
                     )
                     await self._ack(message_id)
+                    await self._clear_dispatch_marker(job_id, message_gen)
                     return
 
-                existing_status, existing_scheduled_at = existing
-
-                if existing_status in (JobStatus.COMPLETED, JobStatus.FAILED):
+                if existing.status in (JobStatus.COMPLETED, JobStatus.FAILED):
                     logger.info(
                         "consumer=%s job_id=%s already terminal status=%s; acknowledging message=%s",
                         self.consumer_name,
                         job_id,
-                        existing_status.value,
+                        existing.status.value,
                         message_id,
                     )
                     await self._ack(message_id)
+                    await self._clear_dispatch_marker(job_id, message_gen)
                     return
 
-                if existing_status == JobStatus.PENDING:
-                    logger.warning(
-                        "consumer=%s job_id=%s scheduled_at=%s is in the future; "
-                        "skipping premature execution and leaving message=%s unacknowledged",
+                if message_gen < existing.delivery_generation:
+                    logger.info(
+                        "consumer=%s job_id=%s obsolete generation=%d (current=%d); acknowledging message=%s",
                         self.consumer_name,
                         job_id,
-                        existing_scheduled_at,
+                        message_gen,
+                        existing.delivery_generation,
+                        message_id,
+                    )
+                    await self._ack(message_id)
+                    await self._clear_dispatch_marker(job_id, message_gen)
+                    return
+
+                if message_gen > existing.delivery_generation:
+                    logger.warning(
+                        "consumer=%s job_id=%s inconsistent future generation=%d (current=%d); "
+                        "leaving message=%s unacknowledged",
+                        self.consumer_name,
+                        job_id,
+                        message_gen,
+                        existing.delivery_generation,
+                        message_id,
+                    )
+                    return
+
+                if existing.status == JobStatus.RUNNING:
+                    lease_valid = (
+                        existing.lease_expires_at is not None
+                        and existing.lease_expires_at > existing.db_now
+                    )
+                    if lease_valid:
+                        logger.warning(
+                            "consumer=%s job_id=%s already running with valid lease; "
+                            "leaving message=%s unacknowledged",
+                            self.consumer_name,
+                            job_id,
+                            message_id,
+                        )
+                    else:
+                        logger.warning(
+                            "consumer=%s job_id=%s running with expired lease; "
+                            "leaving message=%s unacknowledged for recovery",
+                            self.consumer_name,
+                            job_id,
+                            message_id,
+                        )
+                    return
+
+                if existing.attempt_count >= existing.max_attempts:
+                    logger.warning(
+                        "consumer=%s job_id=%s attempt budget exhausted (%d/%d); "
+                        "leaving message=%s unacknowledged",
+                        self.consumer_name,
+                        job_id,
+                        existing.attempt_count,
+                        existing.max_attempts,
                         message_id,
                     )
                     return
 
                 logger.warning(
-                    "consumer=%s job_id=%s already running on another worker; leaving message=%s unacknowledged",
+                    "consumer=%s job_id=%s scheduled_at=%s next_attempt_at=%s not yet eligible; "
+                    "skipping premature execution and leaving message=%s unacknowledged",
                     self.consumer_name,
                     job_id,
+                    existing.scheduled_at,
+                    existing.next_attempt_at,
                     message_id,
                 )
                 return
 
             task_type = row.task_type
             payload = dict(row.payload or {})
+            fencing_token = row.fencing_token
+            delivery_generation = row.delivery_generation
 
         start_ts = time.monotonic()
         logger.info(
-            "consumer=%s job_id=%s event=started task_type=%s",
+            "consumer=%s job_id=%s gen=%d fencing_token=%d event=started task_type=%s",
             self.consumer_name,
             job_id,
+            delivery_generation,
+            fencing_token,
             task_type,
         )
 
-        # Execute task outside any open database transaction.
+        # Execute task outside any open DB transaction while renewing lease via heartbeat.
+        ownership_lost = asyncio.Event()
+        exec_task = asyncio.create_task(execute_task(task_type, payload))
+        heartbeat_task = asyncio.create_task(
+            self._heartbeat_loop(
+                job_id=job_id,
+                delivery_generation=delivery_generation,
+                fencing_token=fencing_token,
+                exec_task=exec_task,
+                ownership_lost=ownership_lost,
+            )
+        )
+
         final_result: dict[str, Any] | None = None
         final_error: str | None = None
         try:
-            final_result = await execute_task(task_type, payload)
+            final_result = await exec_task
             final_status = JobStatus.COMPLETED
         except asyncio.CancelledError:
+            if ownership_lost.is_set():
+                logger.warning(
+                    "consumer=%s job_id=%s fencing_token=%d execution cancelled after lease loss; "
+                    "skipping DB persistence and leaving message=%s unacknowledged",
+                    self.consumer_name,
+                    job_id,
+                    fencing_token,
+                    message_id,
+                )
+                return
             duration_ms = (time.monotonic() - start_ts) * 1000
             logger.warning(
                 "consumer=%s job_id=%s event=cancelled_during_shutdown duration_ms=%.2f message=%s unacknowledged",
@@ -210,37 +416,72 @@ class Worker:
             raise
         except Exception as exc:
             logger.exception(
-                "consumer=%s job_id=%s event=execution_error error=%s",
+                "consumer=%s job_id=%s fencing_token=%d event=execution_error error=%s",
                 self.consumer_name,
                 job_id,
+                fencing_token,
                 exc,
             )
             final_status = JobStatus.FAILED
             final_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if not heartbeat_task.done():
+                heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+        if ownership_lost.is_set():
+            logger.warning(
+                "consumer=%s job_id=%s fencing_token=%d ownership lost; "
+                "skipping DB finalization and leaving message=%s unacknowledged",
+                self.consumer_name,
+                job_id,
+                fencing_token,
+                message_id,
+            )
+            return
 
         duration_ms = (time.monotonic() - start_ts) * 1000
 
-        # Short-lived session 2: persist final outcome, then acknowledge Redis message.
+        # Short-lived session 2: fenced conditional finalization using PostgreSQL time.
         try:
             async with self.session_factory() as session:
-                result = await session.execute(select(Job).where(Job.id == job_id))
-                job = result.scalar_one_or_none()
-                if job is None:
-                    logger.error(
-                        "consumer=%s job_id=%s disappeared before final update; leaving message=%s unacknowledged",
+                db_now = func.clock_timestamp()
+                finalize_stmt = (
+                    update(Job)
+                    .where(
+                        Job.id == job_id,
+                        Job.status == JobStatus.RUNNING,
+                        Job.delivery_generation == delivery_generation,
+                        Job.lease_owner == self.consumer_name,
+                        Job.fencing_token == fencing_token,
+                        Job.lease_expires_at.is_not(None),
+                        Job.lease_expires_at > db_now,
+                    )
+                    .values(
+                        status=final_status,
+                        result=final_result,
+                        error=final_error,
+                        last_error=final_error if final_status == JobStatus.FAILED else Job.last_error,
+                        completed_at=db_now,
+                        updated_at=db_now,
+                        lease_owner=None,
+                        lease_expires_at=None,
+                    )
+                    .returning(Job.id)
+                )
+                updated = (await session.execute(finalize_stmt)).first()
+                await session.commit()
+
+                if updated is None:
+                    logger.warning(
+                        "consumer=%s job_id=%s fencing_token=%d fenced out during finalization; "
+                        "leaving message=%s unacknowledged",
                         self.consumer_name,
                         job_id,
+                        fencing_token,
                         message_id,
                     )
                     return
-
-                completed_at = datetime.now(timezone.utc)
-                job.status = final_status
-                job.result = final_result
-                job.error = final_error
-                job.completed_at = completed_at
-                job.updated_at = completed_at
-                await session.commit()
         except Exception:
             logger.exception(
                 "consumer=%s job_id=%s failed to persist final status; leaving message=%s unacknowledged",
@@ -251,17 +492,20 @@ class Worker:
             return
 
         await self._ack(message_id)
+        await self._clear_dispatch_marker(job_id, delivery_generation)
         logger.info(
-            "consumer=%s job_id=%s event=%s duration_ms=%.2f message=%s acknowledged",
+            "consumer=%s job_id=%s gen=%d fencing_token=%d event=%s duration_ms=%.2f message=%s acknowledged",
             self.consumer_name,
             job_id,
+            delivery_generation,
+            fencing_token,
             final_status.value,
             duration_ms,
             message_id,
         )
 
     async def run_once(self) -> int:
-        """Read and process at most `concurrency` available messages sequentially (legacy helper)."""
+        """Read and process at most one message sequentially (test/helper method)."""
         entries = await self.redis.xreadgroup(
             groupname=self.group_name,
             consumername=self.consumer_name,
@@ -311,11 +555,13 @@ class Worker:
         """Continuously consume and process jobs concurrently up to `concurrency`."""
         await ensure_consumer_group(self.redis, self.stream_name, self.group_name)
         logger.info(
-            "consumer=%s event=listening stream=%s group=%s concurrency=%d",
+            "consumer=%s event=listening stream=%s group=%s concurrency=%d lease_s=%.1f heartbeat_s=%.1f",
             self.consumer_name,
             self.stream_name,
             self.group_name,
             self.concurrency,
+            self.lease_seconds,
+            self.heartbeat_seconds,
         )
 
         event = stop_event or asyncio.Event()

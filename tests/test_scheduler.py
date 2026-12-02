@@ -76,8 +76,8 @@ async def test_immediate_and_delayed_enqueue_and_schema_validation(
     ready_members = await redis_client.zrange(settings.redis_scheduler_ready_key, 0, -1)
     delayed_members = await redis_client.zrange(settings.redis_scheduler_delayed_key, 0, -1)
     assert len(ready_members) == 1
-    assert ready_members[0].endswith(f":{past_id}")
-    assert delayed_members == [future_id]
+    assert ready_members[0].endswith(f":{past_id}:0")
+    assert delayed_members == [f"{future_id}:0"]
 
 
 @pytest.mark.asyncio
@@ -185,7 +185,7 @@ async def test_delayed_job_promotion_and_priority_selection(
     entries_after = await redis_client.xrange(settings.redis_stream_name)
     assert [f["job_id"] for _, f in entries_after] == [imm_id, short_id]
     # Far future job still in delayed queue
-    assert await redis_client.zrange(settings.redis_scheduler_delayed_key, 0, -1) == [far_id]
+    assert await redis_client.zrange(settings.redis_scheduler_delayed_key, 0, -1) == [f"{far_id}:0"]
 
 
 @pytest.mark.asyncio
@@ -247,11 +247,13 @@ async def test_concurrent_duplicate_enqueue_preserves_single_entry_and_fifo(
     ready_members = await redis_client.zrange(settings.redis_scheduler_ready_key, 0, -1, withscores=True)
     assert len(ready_members) == 2
     # job_a retains original priority 5 (score -5.0) and stays ahead of job_b in FIFO
-    assert ready_members[0][0].endswith(f":{job_a}")
+    assert ready_members[0][0].endswith(f":{job_a}:0")
     assert ready_members[0][1] == -5.0
-    assert ready_members[1][0].endswith(f":{job_b}")
+    assert ready_members[1][0].endswith(f":{job_b}:0")
 
-    meta_a = json.loads(await redis_client.hget(settings.redis_scheduler_membership_key, str(job_a)))
+    meta_a = json.loads(
+        await redis_client.hget(settings.redis_scheduler_membership_key, f"{job_a}:0")
+    )
     assert meta_a["priority"] == 5
     assert meta_a["location"] == "ready"
 

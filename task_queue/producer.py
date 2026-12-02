@@ -26,6 +26,7 @@ async def publish_job(
     job_id: uuid.UUID,
     priority: int = 5,
     scheduled_at: datetime | None = None,
+    delivery_generation: int = 0,
     stream_name: str | None = None,
 ) -> EnqueueResult:
     """Enqueue a job into the Redis scheduling queue (ready or delayed)."""
@@ -35,6 +36,7 @@ async def publish_job(
             job_id=job_id,
             priority=priority,
             scheduled_at=scheduled_at,
+            delivery_generation=delivery_generation,
         )
     except SchedulingQueueError as exc:
         raise JobQueueError(job_id=exc.job_id, message=str(exc)) from exc

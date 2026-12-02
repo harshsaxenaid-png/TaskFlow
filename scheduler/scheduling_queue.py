@@ -16,10 +16,12 @@ local ready_key = KEYS[1]
 local delayed_key = KEYS[2]
 local sequence_key = KEYS[3]
 local membership_key = KEYS[4]
+local dispatched_key = KEYS[5]
 
 local job_id = ARGV[1]
 local priority = tonumber(ARGV[2])
 local sched_ms = tonumber(ARGV[3]) or 0
+local generation = tonumber(ARGV[4]) or 0
 
 if not job_id or job_id == "" then
     return redis.error_reply("ERR invalid job_id")
@@ -27,35 +29,53 @@ end
 if not priority or priority < 1 or priority > 10 then
     return redis.error_reply("ERR invalid priority")
 end
+if generation < 0 or generation ~= math.floor(generation) then
+    return redis.error_reply("ERR invalid delivery_generation")
+end
 
-if redis.call("HEXISTS", membership_key, job_id) == 1 then
+local delivery_key = job_id .. ":" .. tostring(generation)
+
+if redis.call("HEXISTS", membership_key, delivery_key) == 1 then
+    local existing = redis.call("HGET", membership_key, delivery_key)
+    return {"duplicate", existing}
+end
+if generation == 0 and redis.call("HEXISTS", membership_key, job_id) == 1 then
     local existing = redis.call("HGET", membership_key, job_id)
     return {"duplicate", existing}
+end
+
+if redis.call("HEXISTS", dispatched_key, delivery_key) == 1 then
+    local existing_marker = redis.call("HGET", dispatched_key, delivery_key)
+    return {"already_dispatched", existing_marker}
 end
 
 local t = redis.call("TIME")
 local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
 if sched_ms > now_ms then
-    redis.call("ZADD", delayed_key, sched_ms, job_id)
+    redis.call("ZADD", delayed_key, sched_ms, delivery_key)
     local meta = cjson.encode({
         location = "delayed",
         priority = priority,
-        member = job_id,
+        member = delivery_key,
+        job_id = job_id,
+        delivery_generation = generation,
         scheduled_ms = sched_ms
     })
-    redis.call("HSET", membership_key, job_id, meta)
+    redis.call("HSET", membership_key, delivery_key, meta)
     return {"delayed", meta}
 else
     local seq = redis.call("INCR", sequence_key)
-    local member = string.format("%016d:%s", seq, job_id)
+    local member = string.format("%016d:%s:%d", seq, job_id, generation)
     redis.call("ZADD", ready_key, -priority, member)
     local meta = cjson.encode({
         location = "ready",
         priority = priority,
-        member = member
+        member = member,
+        job_id = job_id,
+        delivery_generation = generation
     })
-    redis.call("HSET", membership_key, job_id, meta)
+    redis.call("HSET", membership_key, delivery_key, meta)
     return {"ready", meta}
 end
 """
@@ -74,30 +94,59 @@ end
 local t = redis.call("TIME")
 local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
-local due_jobs = redis.call("ZRANGEBYSCORE", delayed_key, "-inf", now_ms, "LIMIT", 0, batch_size)
+local due_members = redis.call("ZRANGEBYSCORE", delayed_key, "-inf", now_ms, "LIMIT", 0, batch_size)
 local promoted = 0
 
-for _, job_id in ipairs(due_jobs) do
-    local meta_raw = redis.call("HGET", membership_key, job_id)
+for _, delayed_member in ipairs(due_members) do
+    local job_id, gen_str = string.match(delayed_member, "^(.+):(%d+)$")
+    local generation = tonumber(gen_str) or 0
+    if not job_id then
+        job_id = delayed_member
+        generation = 0
+    end
+    local delivery_key = job_id .. ":" .. tostring(generation)
+
+    local meta_raw = redis.call("HGET", membership_key, delayed_member)
+    if not meta_raw then
+        meta_raw = redis.call("HGET", membership_key, delivery_key)
+    end
+    if not meta_raw and generation == 0 then
+        meta_raw = redis.call("HGET", membership_key, job_id)
+    end
+
     local priority = 5
     if meta_raw then
         local ok, decoded = pcall(cjson.decode, meta_raw)
-        if ok and decoded and decoded.priority then
-            priority = tonumber(decoded.priority) or 5
+        if ok and decoded then
+            if decoded.priority then
+                priority = tonumber(decoded.priority) or 5
+            end
+            if decoded.job_id then
+                job_id = tostring(decoded.job_id)
+            end
+            if decoded.delivery_generation ~= nil then
+                generation = tonumber(decoded.delivery_generation) or generation
+                delivery_key = job_id .. ":" .. tostring(generation)
+            end
         end
     end
 
     local seq = redis.call("INCR", sequence_key)
-    local member = string.format("%016d:%s", seq, job_id)
+    local ready_member = string.format("%016d:%s:%d", seq, job_id, generation)
 
     -- Insert into destination ready queue before removing from delayed queue.
-    redis.call("ZADD", ready_key, -priority, member)
-    redis.call("HSET", membership_key, job_id, cjson.encode({
+    redis.call("ZADD", ready_key, -priority, ready_member)
+    redis.call("HSET", membership_key, delivery_key, cjson.encode({
         location = "ready",
         priority = priority,
-        member = member
+        member = ready_member,
+        job_id = job_id,
+        delivery_generation = generation
     }))
-    redis.call("ZREM", delayed_key, job_id)
+    if delayed_member ~= delivery_key then
+        redis.call("HDEL", membership_key, delayed_member)
+    end
+    redis.call("ZREM", delayed_key, delayed_member)
     promoted = promoted + 1
 end
 
@@ -108,6 +157,7 @@ DISPATCH_READY_LUA = """
 local ready_key = KEYS[1]
 local stream_key = KEYS[2]
 local membership_key = KEYS[3]
+local dispatched_key = KEYS[4]
 
 local batch_size = tonumber(ARGV[1])
 local max_backlog = tonumber(ARGV[2])
@@ -154,17 +204,47 @@ if capacity <= 0 then
     return {"OK", 0}
 end
 
+local t = redis.call("TIME")
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
 local to_dispatch = math.min(capacity, batch_size)
 local members = redis.call("ZRANGE", ready_key, 0, to_dispatch - 1)
 local dispatched = 0
 
 for _, member in ipairs(members) do
-    local job_id = string.match(member, "^%d+:(.+)$") or member
-    -- Insert into destination stream before removing from ready queue and membership.
-    redis.call("XADD", stream_key, "*", "job_id", job_id)
+    local job_id, gen_str = string.match(member, "^%d+:(.+):(%d+)$")
+    local generation = tonumber(gen_str)
+    if not job_id then
+        job_id = string.match(member, "^%d+:(.+)$") or member
+        generation = 0
+    end
+    local delivery_key = job_id .. ":" .. tostring(generation)
+
+    if redis.call("HEXISTS", dispatched_key, delivery_key) == 0 then
+        local stream_id = redis.call(
+            "XADD",
+            stream_key,
+            "*",
+            "job_id",
+            job_id,
+            "delivery_generation",
+            tostring(generation)
+        )
+        local marker = cjson.encode({
+            stream_id = stream_id,
+            job_id = job_id,
+            delivery_generation = generation,
+            dispatched_ms = now_ms
+        })
+        redis.call("HSET", dispatched_key, delivery_key, marker)
+        dispatched = dispatched + 1
+    end
+
     redis.call("ZREM", ready_key, member)
-    redis.call("HDEL", membership_key, job_id)
-    dispatched = dispatched + 1
+    redis.call("HDEL", membership_key, delivery_key)
+    if generation == 0 then
+        redis.call("HDEL", membership_key, job_id)
+    end
 end
 
 return {"OK", dispatched}
@@ -185,12 +265,17 @@ class LagUnavailableError(Exception):
 
 @dataclass(frozen=True)
 class EnqueueResult:
-    outcome: str  # "ready", "delayed", or "duplicate"
+    outcome: str  # "ready", "delayed", "duplicate", or "already_dispatched"
     metadata: str
 
 
+def make_delivery_key(job_id: uuid.UUID | str, generation: int = 0) -> str:
+    """Return the canonical Redis logical delivery key '<job_id>:<generation>'."""
+    return f"{job_id}:{generation}"
+
+
 class SchedulingQueue:
-    """Atomic Redis Sorted Set and Lua-based scheduling queue."""
+    """Atomic Redis Sorted Set and Lua-based generation-aware scheduling queue."""
 
     def __init__(
         self,
@@ -199,6 +284,7 @@ class SchedulingQueue:
         delayed_key: str | None = None,
         sequence_key: str | None = None,
         membership_key: str | None = None,
+        dispatched_key: str | None = None,
         stream_name: str | None = None,
         group_name: str | None = None,
     ) -> None:
@@ -208,6 +294,7 @@ class SchedulingQueue:
         self.delayed_key = delayed_key or settings.redis_scheduler_delayed_key
         self.sequence_key = sequence_key or settings.redis_scheduler_sequence_key
         self.membership_key = membership_key or settings.redis_scheduler_membership_key
+        self.dispatched_key = dispatched_key or settings.redis_scheduler_dispatched_key
         self.stream_name = stream_name or settings.redis_stream_name
         self.group_name = group_name or settings.redis_consumer_group
 
@@ -220,8 +307,9 @@ class SchedulingQueue:
         job_id: uuid.UUID,
         priority: int = 5,
         scheduled_at: datetime | None = None,
+        delivery_generation: int = 0,
     ) -> EnqueueResult:
-        """Atomically enqueue a job into ready or delayed queue with duplicate protection."""
+        """Atomically enqueue a job generation into ready or delayed queue."""
         sched_ms = 0
         if scheduled_at is not None:
             utc_dt = (
@@ -238,15 +326,27 @@ class SchedulingQueue:
                     self.delayed_key,
                     self.sequence_key,
                     self.membership_key,
+                    self.dispatched_key,
                 ],
-                args=[str(job_id), str(priority), str(sched_ms)],
+                args=[str(job_id), str(priority), str(sched_ms), str(delivery_generation)],
             )
             outcome = str(res[0])
             meta = str(res[1])
-            logger.info("Enqueued job_id=%s outcome=%s priority=%d", job_id, outcome, priority)
+            logger.info(
+                "Enqueued job_id=%s gen=%d outcome=%s priority=%d",
+                job_id,
+                delivery_generation,
+                outcome,
+                priority,
+            )
             return EnqueueResult(outcome=outcome, metadata=meta)
         except (RedisError, OSError) as exc:
-            logger.error("Failed to schedule job %s in Redis: %s", job_id, exc)
+            logger.error(
+                "Failed to schedule job %s (gen=%d) in Redis: %s",
+                job_id,
+                delivery_generation,
+                exc,
+            )
             raise SchedulingQueueError(
                 job_id=job_id,
                 message=f"Job {job_id} was saved but failed to schedule in Redis",
@@ -277,7 +377,12 @@ class SchedulingQueue:
     async def dispatch_ready_jobs(self, batch_size: int = 50, max_backlog: int = 9) -> int:
         """Dispatch highest-priority ready jobs to Redis Streams within backlog capacity."""
         res = await self._dispatch_script(
-            keys=[self.ready_key, self.stream_name, self.membership_key],
+            keys=[
+                self.ready_key,
+                self.stream_name,
+                self.membership_key,
+                self.dispatched_key,
+            ],
             args=[str(batch_size), str(max_backlog), self.group_name],
         )
         status_tag = str(res[0])
@@ -289,3 +394,9 @@ class SchedulingQueue:
             logger.info("Dispatched %d ready job(s) to stream '%s'", dispatched, self.stream_name)
         return dispatched
 
+    async def clear_dispatch_marker(self, job_id: uuid.UUID, delivery_generation: int) -> None:
+        """Remove the generation-specific dispatch marker after safe resolution."""
+        await self.redis.hdel(
+            self.dispatched_key,
+            make_delivery_key(job_id, delivery_generation),
+        )

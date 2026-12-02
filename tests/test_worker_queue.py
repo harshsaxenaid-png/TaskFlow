@@ -41,7 +41,7 @@ async def test_job_published_to_redis_stream(client: AsyncClient, redis_client: 
 
     ready_members = await redis_client.zrange(settings.redis_scheduler_ready_key, 0, -1)
     assert len(ready_members) == 1
-    assert ready_members[0].endswith(f":{job_id}")
+    assert ready_members[0].endswith(f":{job_id}:0")
 
     await ensure_consumer_group(redis_client)
     scheduler = Scheduler(redis_client=redis_client)

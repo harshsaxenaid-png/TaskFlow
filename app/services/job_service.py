@@ -35,6 +35,7 @@ class JobService:
             job.id,
             priority=job.priority,
             scheduled_at=job.scheduled_at,
+            delivery_generation=job.delivery_generation,
         )
         return job
 
