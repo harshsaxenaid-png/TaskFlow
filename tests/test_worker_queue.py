@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
 from app.models.job import Job, JobStatus
+from scheduler.scheduler import Scheduler
+from scheduler.scheduling_queue import SchedulingQueue
 from task_queue.redis_client import ensure_consumer_group
 from workers.worker import Worker
 
@@ -37,6 +39,14 @@ async def test_job_published_to_redis_stream(client: AsyncClient, redis_client: 
     assert resp.status_code == 201
     job_id = resp.json()["id"]
 
+    ready_members = await redis_client.zrange(settings.redis_scheduler_ready_key, 0, -1)
+    assert len(ready_members) == 1
+    assert ready_members[0].endswith(f":{job_id}")
+
+    await ensure_consumer_group(redis_client)
+    scheduler = Scheduler(redis_client=redis_client)
+    await scheduler.run_cycle()
+
     messages = await redis_client.xrange(settings.redis_stream_name)
     assert len(messages) == 1
     _msg_id, fields = messages[0]
@@ -59,6 +69,9 @@ async def test_background_execution_and_result_storage(
     )
     assert resp.status_code == 201
     job_id = resp.json()["id"]
+
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
 
     stop_event = asyncio.Event()
     worker = Worker(
@@ -124,6 +137,9 @@ async def test_status_transitions_pending_running_completed(
     job_id = resp.json()["id"]
     assert resp.json()["status"] == "pending"
 
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
+
     stop_event = asyncio.Event()
     worker = Worker(
         redis_client=redis_client,
@@ -172,6 +188,9 @@ async def test_failed_task_handling_without_crashing_worker(
     )
     fail_id = fail_resp.json()["id"]
     echo_id = echo_resp.json()["id"]
+
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
 
     stop_event = asyncio.Event()
     worker = Worker(
@@ -236,6 +255,7 @@ async def test_no_ack_when_final_db_persistence_fails(
             return False
 
     await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     worker = Worker(
         redis_client=redis_client,
         session_factory=FailingFinalSessionFactory(),
@@ -264,6 +284,9 @@ async def test_jobs_submitted_before_worker_startup_are_processed(
     )
     assert resp.status_code == 201
     job_id = resp.json()["id"]
+
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
 
     # Consumer group does not exist yet; worker must create it from 0-0 and process the job.
     stop_event = asyncio.Event()
@@ -295,10 +318,11 @@ async def test_redis_publish_failure_returns_503_and_retains_db_record(
     db_session: AsyncSession,
     monkeypatch,
 ) -> None:
-    async def failing_xadd(*args, **kwargs):
+    async def failing_evalsha(*args, **kwargs):
         raise RedisError("Simulated Redis outage")
 
-    monkeypatch.setattr(redis_client, "xadd", failing_xadd)
+    monkeypatch.setattr(redis_client, "evalsha", failing_evalsha)
+    monkeypatch.setattr(redis_client, "eval", failing_evalsha)
 
     resp = await client.post(
         "/api/v1/jobs",
@@ -307,7 +331,7 @@ async def test_redis_publish_failure_returns_503_and_retains_db_record(
     assert resp.status_code == 503
     body = resp.json()
     job_id = uuid.UUID(body["job_id"])
-    assert "failed to enqueue" in body["detail"].lower()
+    assert "failed to schedule" in body["detail"].lower()
 
     result = await db_session.execute(select(Job).where(Job.id == job_id))
     stored_job = result.scalar_one_or_none()

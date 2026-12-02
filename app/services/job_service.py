@@ -22,14 +22,20 @@ class JobService:
             task_type=job_in.task_type,
             payload=job_in.payload,
             priority=job_in.priority,
+            scheduled_at=job_in.scheduled_at,
             status=JobStatus.PENDING,
         )
         db.add(job)
         await db.commit()
         await db.refresh(job)
 
-        # Publish only after PostgreSQL commit succeeds.
-        await publish_job(redis_client, job.id)
+        # Schedule only after PostgreSQL commit succeeds.
+        await publish_job(
+            redis_client,
+            job.id,
+            priority=job.priority,
+            scheduled_at=job.scheduled_at,
+        )
         return job
 
     @staticmethod

@@ -5,11 +5,11 @@ import signal
 import socket
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from redis.asyncio import Redis
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
@@ -116,7 +116,14 @@ class Worker:
             now = datetime.now(timezone.utc)
             acquire_stmt = (
                 update(Job)
-                .where(Job.id == job_id, Job.status == JobStatus.PENDING)
+                .where(
+                    Job.id == job_id,
+                    Job.status == JobStatus.PENDING,
+                    or_(
+                        Job.scheduled_at.is_(None),
+                        Job.scheduled_at <= now + timedelta(seconds=1),
+                    ),
+                )
                 .values(status=JobStatus.RUNNING, started_at=now, updated_at=now)
                 .returning(Job.task_type, Job.payload)
             )
@@ -124,11 +131,13 @@ class Worker:
             await session.commit()
 
             if row is None:
-                existing_status = (
-                    await session.execute(select(Job.status).where(Job.id == job_id))
-                ).scalar_one_or_none()
+                existing = (
+                    await session.execute(
+                        select(Job.status, Job.scheduled_at).where(Job.id == job_id)
+                    )
+                ).first()
 
-                if existing_status is None:
+                if existing is None:
                     logger.warning(
                         "consumer=%s job_id=%s not found in database; acknowledging message=%s",
                         self.consumer_name,
@@ -137,6 +146,8 @@ class Worker:
                     )
                     await self._ack(message_id)
                     return
+
+                existing_status, existing_scheduled_at = existing
 
                 if existing_status in (JobStatus.COMPLETED, JobStatus.FAILED):
                     logger.info(
@@ -147,6 +158,17 @@ class Worker:
                         message_id,
                     )
                     await self._ack(message_id)
+                    return
+
+                if existing_status == JobStatus.PENDING:
+                    logger.warning(
+                        "consumer=%s job_id=%s scheduled_at=%s is in the future; "
+                        "skipping premature execution and leaving message=%s unacknowledged",
+                        self.consumer_name,
+                        job_id,
+                        existing_scheduled_at,
+                        message_id,
+                    )
                     return
 
                 logger.warning(

@@ -49,10 +49,49 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-taskflow:jobs}
       REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-taskflow:workers}
+      REDIS_SCHEDULER_READY_KEY: ${REDIS_SCHEDULER_READY_KEY:-taskflow:scheduler:ready}
+      REDIS_SCHEDULER_DELAYED_KEY: ${REDIS_SCHEDULER_DELAYED_KEY:-taskflow:scheduler:delayed}
+      REDIS_SCHEDULER_SEQUENCE_KEY: ${REDIS_SCHEDULER_SEQUENCE_KEY:-taskflow:scheduler:sequence}
+      REDIS_SCHEDULER_MEMBERSHIP_KEY: ${REDIS_SCHEDULER_MEMBERSHIP_KEY:-taskflow:scheduler:membership}
       WORKER_BLOCK_MS: ${WORKER_BLOCK_MS:-5000}
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  scheduler:
+    build: .
+    container_name: taskflow_scheduler
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-TaskFlow}
+      APP_ENV: ${APP_ENV:-development}
+      DEBUG: ${DEBUG:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_STREAM_NAME: ${REDIS_STREAM_NAME:-taskflow:jobs}
+      REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-taskflow:workers}
+      REDIS_SCHEDULER_READY_KEY: ${REDIS_SCHEDULER_READY_KEY:-taskflow:scheduler:ready}
+      REDIS_SCHEDULER_DELAYED_KEY: ${REDIS_SCHEDULER_DELAYED_KEY:-taskflow:scheduler:delayed}
+      REDIS_SCHEDULER_SEQUENCE_KEY: ${REDIS_SCHEDULER_SEQUENCE_KEY:-taskflow:scheduler:sequence}
+      REDIS_SCHEDULER_MEMBERSHIP_KEY: ${REDIS_SCHEDULER_MEMBERSHIP_KEY:-taskflow:scheduler:membership}
+      SCHEDULER_POLL_INTERVAL_MS: ${SCHEDULER_POLL_INTERVAL_MS:-100}
+      SCHEDULER_BATCH_SIZE: ${SCHEDULER_BATCH_SIZE:-50}
+      SCHEDULER_MAX_STREAM_BACKLOG: ${SCHEDULER_MAX_STREAM_BACKLOG:-9}
+    stop_grace_period: 10s
+    restart: unless-stopped
+    command: python -m scheduler.scheduler
 
   worker:
     build: .
@@ -60,6 +99,8 @@ services:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      api:
         condition: service_healthy
     environment:
       APP_NAME: ${APP_NAME:-TaskFlow}
@@ -74,7 +115,7 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
       WORKER_SHUTDOWN_GRACE_SECONDS: ${WORKER_SHUTDOWN_GRACE_SECONDS:-10}
     stop_grace_period: 15s
-    command: sh -c "alembic upgrade head && python -m workers.worker"
+    command: python -m workers.worker
 
 volumes:
   postgres_data:

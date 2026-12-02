@@ -1,16 +1,20 @@
 import logging
 import uuid
+from datetime import datetime
 
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
 
-from app.core.config import get_settings
+from scheduler.scheduling_queue import (
+    EnqueueResult,
+    SchedulingQueue,
+    SchedulingQueueError,
+)
 
 logger = logging.getLogger("taskflow.producer")
 
 
 class JobQueueError(Exception):
-    """Raised when publishing a job to Redis Streams fails."""
+    """Raised when scheduling a job in Redis fails."""
 
     def __init__(self, job_id: uuid.UUID, message: str) -> None:
         self.job_id = job_id
@@ -20,19 +24,17 @@ class JobQueueError(Exception):
 async def publish_job(
     client: Redis,
     job_id: uuid.UUID,
+    priority: int = 5,
+    scheduled_at: datetime | None = None,
     stream_name: str | None = None,
-) -> str:
-    """Publish a job ID to Redis Streams and return the stream message ID."""
-    settings = get_settings()
-    stream = stream_name or settings.redis_stream_name
-
+) -> EnqueueResult:
+    """Enqueue a job into the Redis scheduling queue (ready or delayed)."""
+    queue = SchedulingQueue(redis_client=client, stream_name=stream_name)
     try:
-        message_id: str = await client.xadd(stream, {"job_id": str(job_id)})
-        logger.info("Published job %s to stream '%s' (message_id=%s)", job_id, stream, message_id)
-        return message_id
-    except (RedisError, OSError) as exc:
-        logger.error("Failed to publish job %s to Redis stream '%s': %s", job_id, stream, exc)
-        raise JobQueueError(
+        return await queue.enqueue(
             job_id=job_id,
-            message=f"Job {job_id} was saved but failed to enqueue in Redis",
-        ) from exc
+            priority=priority,
+            scheduled_at=scheduled_at,
+        )
+    except SchedulingQueueError as exc:
+        raise JobQueueError(job_id=exc.job_id, message=str(exc)) from exc

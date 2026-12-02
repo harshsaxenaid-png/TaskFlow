@@ -1,79 +1,97 @@
 # TaskFlow
 
-TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 3 adds bounded `asyncio` concurrency per worker, atomic job acquisition, graceful shutdown, and horizontal worker scaling with Docker Compose.
+TaskFlow is a distributed task processing engine with advanced API rate limiting. Phase 4 adds priority-based scheduling, delayed job execution (`scheduled_at`), Redis Sorted Sets with atomic Lua queue transfers, duplicate enqueue protection while queued, and bounded stream dispatch.
 
 ## Architecture
 
 ```text
-Client → FastAPI → PostgreSQL (pending) → Redis Streams (XADD)
-                                               │
-                 ┌─────────────────────────────┼─────────────────────────────┐
-                 ▼                             ▼                             ▼
-           Worker Replica 1              Worker Replica 2              Worker Replica N
-     (asyncio concurrency <= K)    (asyncio concurrency <= K)    (asyncio concurrency <= K)
-                 │                             │                             │
-                 └──────────────► PostgreSQL (completed/failed) ◄────────────┘
-                                               │
-                                         Redis (XACK)
+Client → FastAPI → PostgreSQL (pending) → Redis Sorted Sets (ready / delayed)
+                                                    │
+                                              Scheduler (Lua)
+                                                    │
+                                      Redis Streams (taskflow:jobs)
+                                                    │
+                                     Concurrent Workers (XREADGROUP)
+                                                    │
+                                    PostgreSQL (completed / failed) → Redis (XACK)
 ```
 
-- **PostgreSQL** is the source of truth for job metadata, status, payloads, results, and errors.
-- **Redis Streams** (`taskflow:jobs`, consumer group `taskflow:workers`) distributes messages across worker replicas.
-- **Concurrent Worker** (`workers/worker.py`) bounds active `asyncio` tasks with `WORKER_CONCURRENCY`, fetches at most `available_slots` messages via `XREADGROUP`, atomically transitions `pending → running`, and acknowledges messages only after the final DB commit succeeds.
+- **PostgreSQL** is the source of truth for job metadata, `priority`, `scheduled_at`, status, payloads, results, and errors.
+- **Redis Sorted Sets**:
+  - `taskflow:scheduler:ready`: Score `-priority` (10 highest, 1 lowest); member `<16-digit-seq>:<job_id>` for strict equal-priority FIFO.
+  - `taskflow:scheduler:delayed`: Score `scheduled_at` in Unix milliseconds (rounded upward); member `<job_id>`.
+  - `taskflow:scheduler:sequence`: Monotonic counter for ready-queue FIFO ordering.
+  - `taskflow:scheduler:membership`: Hash mapping `<job_id>` → JSON metadata (`location`, `priority`, `member`) for duplicate enqueue protection while queued.
+- **Atomic Lua Transfers**: Enqueue, delayed-to-ready promotion (using Redis `TIME`), and ready-to-stream dispatch are executed atomically in Redis Lua, inserting into the destination before removing from the source.
 
-## Configuration
+## Bounded Stream Dispatch & Configuration
 
-Key worker environment variables (see `.env.example`):
+To preserve priority effectiveness, the scheduler limits unread stream lag rather than dumping the entire ready queue into Redis Streams:
 
-- `WORKER_CONCURRENCY=3` — Maximum concurrent jobs per worker (positive integer; `1` preserves sequential execution).
-- `WORKER_BLOCK_MS=5000` — Finite blocking interval in milliseconds for `XREADGROUP`.
-- `WORKER_SHUTDOWN_GRACE_SECONDS=10` — Grace period for active jobs to finish on `SIGINT`/`SIGTERM` (Docker `stop_grace_period` is `15s`).
-- `REDIS_CONSUMER_NAME=` — Optional override; when unset, each worker generates a unique `worker-<hostname>-<pid>-<uuid8>` identity.
+```text
+available_capacity = max(0, SCHEDULER_MAX_STREAM_BACKLOG - current_unread_lag)
+dispatch_count     = min(available_capacity, SCHEDULER_BATCH_SIZE, ready_queue_size)
+```
 
-## Setup and Scaling
+Key environment variables (`.env.example`):
 
-Start the default stack (1 API, 1 PostgreSQL, 1 Redis, 1 worker):
+- `SCHEDULER_POLL_INTERVAL_MS=100`
+- `SCHEDULER_BATCH_SIZE=50`
+- `SCHEDULER_MAX_STREAM_BACKLOG=9`
+- `WORKER_CONCURRENCY=3`
+
+## Job Submission Examples
+
+Immediate high-priority job:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"task_type": "generate_report", "payload": {"report_id": 101}, "priority": 10}'
+```
+
+Delayed job (timezone-aware timestamp, normalized to UTC):
+
+```bash
+curl -X POST http://localhost:8000/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"task_type": "generate_report", "payload": {"report_id": 102}, "priority": 5, "scheduled_at": "2030-01-01T10:00:00Z"}'
+```
+
+## Docker Compose Commands
 
 ```bash
 docker-compose up -d --build
-```
-
-Scale workers horizontally:
-
-```bash
 docker-compose up -d --scale worker=3
 docker-compose ps
-docker-compose logs -f worker
+docker-compose logs -f scheduler worker
 docker-compose up -d --scale worker=1
 ```
 
-Inspect Redis consumer-group distribution:
+## Lag Failure Diagnostics
+
+If consumer-group `lag` is temporarily unavailable, the scheduler suspends new stream dispatch (preserving ready jobs and continuing delayed promotion) and logs warnings/errors. Inspect stream and group state with:
 
 ```bash
-docker exec taskflow_redis redis-cli XINFO CONSUMERS taskflow:jobs taskflow:workers
+docker exec taskflow_redis redis-cli XINFO GROUPS taskflow:jobs
+docker exec taskflow_redis redis-cli XINFO STREAM taskflow:jobs
 docker exec taskflow_redis redis-cli XPENDING taskflow:jobs taskflow:workers
 ```
 
-## Preliminary Concurrency Experiment Results
+## Phase 4 Verification Results
 
-Measured using `generate_report` (`0.5s` async sleep per job):
+- **Pytest**: `.venv/bin/pytest -v` passed **33/33 tests in 7.39s**.
+- **Exp A (Priority)**: Submitted `[1, 5, 10, 3, 8]`; stream dispatch order matched `[10, 8, 5, 3, 1]`.
+- **Exp B (Equal-Priority FIFO)**: 5 jobs with priority `5` dispatched in exact submission order.
+- **Exp C (Delayed)**: Immediate job completed while 3s and 5s delayed jobs remained `pending`; both executed strictly after `scheduled_at` (`2026-12-02T12:42:10.801419Z` → `10.852159Z`, `12:42:12.802016Z` → `12.839024Z`).
+- **Exp D (Duplicate & Restart)**: 4 concurrent duplicate enqueues returned `duplicate`, `ready_count=1`; after scheduler/worker restart, job completed.
+- **Exp E (Dispatch Buffer, 3 workers × concurrency 3, 18 × 0.5s jobs)**:
+  - `SCHEDULER_MAX_STREAM_BACKLOG=3`: `18/18` completed in `1.420s` (`12.68 jobs/s`, `max_lag=3`, `max_concurrent=9`).
+  - `SCHEDULER_MAX_STREAM_BACKLOG=9`: `18/18` completed in `1.219s` (`14.76 jobs/s`, `max_lag=9`, `max_concurrent=9`).
+- **Exp F (Lag Unavailable, isolated Redis DB 1)**: Suspended dispatch (`dispatched=0`, `ready=1`), emitted warning, and automatically resumed (`dispatched=1`, `ready=0`) once group lag recovered.
 
-| Experiment | Workers | `WORKER_CONCURRENCY` | Jobs | Completed | Elapsed (s) | Max Observed Concurrent |
-| --- | --- | --- | --- | --- | --- | --- |
-| A — Sequential | 1 | 1 | 6 | 6 | 3.294 | 1 |
-| B — Single Worker Concurrent | 1 | 3 | 6 | 6 | 1.235 | 3 |
-| C — Distributed Workers | 3 | 3 | 18 | 18 | 1.272 | 9 |
-| D — Failure Isolation | 3 | 3 | 4 (3 ok + 1 fail) | 3 (+1 failed) | 0.670 | 3 |
+## Scheduling Guarantees and Limitations
 
-*Note: `asyncio` concurrency overlaps I/O-bound / `await`-based workloads; it does not provide parallel execution for CPU-bound Python code.*
-
-## Current Limitations
-
-- Interrupted jobs whose grace period expires during shutdown remain `running` in PostgreSQL and unacknowledged in Redis; recovery of abandoned jobs is deferred to Phase 5.
-- Retries, DLQ, priority scheduling, and rate limiting are deferred to Phases 4–6.
-
-## Testing
-
-```bash
-.venv/bin/pytest -v
-```
+- Priority ordering applies to jobs waiting in `taskflow:scheduler:ready`; running jobs and already-dispatched stream messages are not preempted or reordered.
+- Sustained high-priority traffic can cause low-priority starvation (priority aging is not implemented).
+- Duplicate enqueue protection applies while a job is in the scheduling queues; retries, DLQ, crash recovery, and reconciliation belong to Phase 5.

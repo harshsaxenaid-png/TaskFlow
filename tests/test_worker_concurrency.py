@@ -8,6 +8,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
+from scheduler.scheduler import Scheduler
 from task_queue.redis_client import ensure_consumer_group
 from workers import tasks as worker_tasks
 from workers.worker import Worker, default_consumer_name
@@ -56,6 +57,8 @@ async def test_concurrent_execution_within_single_worker(
         job_ids.append(resp.json()["id"])
 
     stop_event = asyncio.Event()
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     worker = Worker(
         redis_client=redis_client,
         session_factory=session_factory,
@@ -109,6 +112,8 @@ async def test_concurrency_limit_never_exceeded(
         job_ids.append(resp.json()["id"])
 
     stop_event = asyncio.Event()
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     worker = Worker(
         redis_client=redis_client,
         session_factory=session_factory,
@@ -165,6 +170,8 @@ async def test_concurrency_one_preserves_sequential_execution(
         job_ids.append(resp.json()["id"])
 
     stop_event = asyncio.Event()
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     worker = Worker(
         redis_client=redis_client,
         session_factory=session_factory,
@@ -215,6 +222,8 @@ async def test_failure_isolation_during_concurrent_execution(
         ok_ids.append(r.json()["id"])
 
     fail_id = fail_resp.json()["id"]
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     stop_event = asyncio.Event()
     worker = Worker(
         redis_client=redis_client,
@@ -275,6 +284,8 @@ async def test_two_workers_share_consumer_group(
         job_ids.append(r.json()["id"])
 
     stop_event = asyncio.Event()
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     w1 = Worker(
         redis_client=redis_client,
         session_factory=session_factory,
@@ -337,10 +348,11 @@ async def test_atomic_pending_to_running_prevents_duplicate_execution(
         json={"task_type": "gated_task", "payload": {}},
     )
     job_id = resp.json()["id"]
-    # Duplicate message for the same job_id
-    dup_msg_id = await redis_client.xadd(settings.redis_stream_name, {"job_id": job_id})
 
     await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
+    # Duplicate message for the same job_id
+    dup_msg_id = await redis_client.xadd(settings.redis_stream_name, {"job_id": job_id})
     w1 = Worker(
         redis_client=redis_client,
         session_factory=session_factory,
@@ -414,6 +426,8 @@ async def test_graceful_shutdown_finishes_active_job(
     job_id = resp.json()["id"]
 
     stop_event = asyncio.Event()
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     worker = Worker(
         redis_client=redis_client,
         session_factory=session_factory,
@@ -462,6 +476,8 @@ async def test_grace_period_expiry_leaves_job_unacknowledged_and_not_failed(
     job_id = resp.json()["id"]
 
     stop_event = asyncio.Event()
+    await ensure_consumer_group(redis_client)
+    await Scheduler(redis_client=redis_client).run_cycle()
     worker = Worker(
         redis_client=redis_client,
         session_factory=session_factory,

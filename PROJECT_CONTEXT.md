@@ -9,7 +9,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 1. **Backend Foundation** *(Completed)*
 2. **Redis Task Queue and Worker Engine** *(Completed)*
 3. **Concurrency and Distributed Workers** *(Completed)*
-4. Priority and Delayed Job Scheduling
+4. **Priority and Delayed Job Scheduling** *(Completed)*
 5. Fault Tolerance and Recovery
 6. Advanced Distributed API Rate Limiting
 7. Monitoring Dashboard
@@ -22,28 +22,20 @@ TaskFlow/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py
-│   ├── api/
-│   │   ├── __init__.py
-│   │   └── jobs.py
-│   ├── core/
-│   │   ├── __init__.py
-│   │   └── config.py
-│   ├── db/
-│   │   ├── __init__.py
-│   │   └── session.py
-│   ├── models/
-│   │   ├── __init__.py
-│   │   └── job.py
-│   ├── schemas/
-│   │   ├── __init__.py
-│   │   └── job.py
-│   └── services/
-│       ├── __init__.py
-│       └── job_service.py
+│   ├── api/ (__init__.py, jobs.py)
+│   ├── core/ (__init__.py, config.py)
+│   ├── db/ (__init__.py, session.py)
+│   ├── models/ (__init__.py, job.py)
+│   ├── schemas/ (__init__.py, job.py)
+│   └── services/ (__init__.py, job_service.py)
 ├── task_queue/
 │   ├── __init__.py
 │   ├── redis_client.py
 │   └── producer.py
+├── scheduler/
+│   ├── __init__.py
+│   ├── scheduler.py
+│   └── scheduling_queue.py
 ├── workers/
 │   ├── __init__.py
 │   ├── worker.py
@@ -52,13 +44,15 @@ TaskFlow/
 │   ├── env.py
 │   ├── script.py.mako
 │   └── versions/
-│       └── 0001_create_jobs_table.py
+│       ├── 0001_create_jobs_table.py
+│       └── 0002_add_scheduled_at_to_jobs.py
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py
 │   ├── test_jobs.py
 │   ├── test_worker_queue.py
-│   └── test_worker_concurrency.py
+│   ├── test_worker_concurrency.py
+│   └── test_scheduler.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -69,40 +63,50 @@ TaskFlow/
 └── README.md
 ```
 
-## Phase 3 Implementation Details
+## Phase 4 Implementation Details
 
-- **Bounded Concurrency** (`workers/worker.py`, `app/core/config.py`):
-  - Added `WORKER_CONCURRENCY` (validated `>= 1`, default `3`) and `WORKER_SHUTDOWN_GRACE_SECONDS` (validated `> 0`, default `10.0`).
-  - `Worker.run_forever` tracks active `asyncio.Task`s in `self._active_tasks` bounded by `self.concurrency` and an `asyncio.Semaphore`.
-  - `XREADGROUP` requests `count=available_slots` so the worker never prefetches more messages than free execution slots. When all slots are occupied, it waits for either a task completion or `stop_event`.
-- **Worker Identity & Structured Logging**:
-  - `default_consumer_name()` generates `worker-<hostname>-<pid>-<uuid8>` when `REDIS_CONSUMER_NAME` is unset, ensuring unique identities across Docker Compose replicas.
-  - Logs include `consumer`, `job_id`, lifecycle event, and `duration_ms`.
-- **Database Session & Atomic Job Acquisition**:
-  - Each concurrent task opens independent short-lived `AsyncSession` instances for acquisition and final persistence; no session is shared across tasks or held open during task execution.
-  - Atomic `UPDATE jobs SET status='running', started_at=..., updated_at=... WHERE id=:id AND status='pending' RETURNING task_type, payload` prevents duplicate execution.
-  - Terminal jobs (`completed`/`failed`) are acknowledged without re-execution; jobs already `running` on another worker are left unacknowledged and skipped.
-- **Graceful Shutdown**:
-  - On `SIGINT`/`SIGTERM`, the worker stops reading new messages, drains active tasks up to `WORKER_SHUTDOWN_GRACE_SECONDS`, cancels remaining tasks if the grace period expires without marking them `failed` and without calling `XACK`, then closes Redis and DB pools.
-  - `docker-compose.yml` removes `container_name` from `worker` to allow `--scale worker=N`, sets `stop_grace_period: 15s`, and leaves `REDIS_CONSUMER_NAME` unset.
+- **Database Migration** (`migrations/versions/0002_add_scheduled_at_to_jobs.py`):
+  - Added nullable, indexed `scheduled_at` (`TIMESTAMP WITH TIME ZONE`) to `jobs`.
+  - `JobCreate` validates `scheduled_at` is timezone-aware and normalizes it to UTC; `JobCreateResponse`, `JobResponse`, and `JobStatusResponse` expose `scheduled_at`.
+- **Redis Scheduling Keys & Data Representation** (`scheduler/scheduling_queue.py`):
+  - `taskflow:scheduler:ready` (Sorted Set): score `-priority`, member `<16-digit-seq>:<job_id>`.
+  - `taskflow:scheduler:delayed` (Sorted Set): score `ceil(scheduled_at * 1000)` in Unix ms, member `<job_id>`.
+  - `taskflow:scheduler:sequence`: `INCR` counter for FIFO tie-breaking.
+  - `taskflow:scheduler:membership` (Hash): `<job_id>` → JSON metadata (`location`, `priority`, `member`).
+- **Duplicate Enqueue Protection & Atomic Lua Transfers**:
+  - `ENQUEUE_LUA`: checks `HEXISTS` on `membership`, uses Redis `TIME` to route future jobs to `delayed` and immediate/past jobs to `ready`. Duplicate attempts return `"duplicate"` without mutating priority, timestamp, or FIFO position.
+  - `PROMOTE_DELAYED_LUA`: promotes due jobs (`ZRANGEBYSCORE -inf now_ms LIMIT 0 batch_size`), inserting into `ready` and updating `membership` before `ZREM` from `delayed`.
+  - `DISPATCH_READY_LUA`: reads `XINFO GROUPS` `lag` atomically; if unavailable/invalid returns `ERR_LAG`; otherwise dispatches up to `min(max(0, max_backlog - lag), batch_size)` items via `XADD` before `ZREM` from `ready` and `HDEL` from `membership`.
+- **Scheduler Service** (`scheduler/scheduler.py`):
+  - Independent async service running `promote_due_jobs` (draining all due batches) followed by `dispatch_ready_jobs`.
+  - Suspends dispatch with rate-limited diagnostics if lag is unavailable, resuming automatically when lag recovers.
+- **Worker Safeguard & Docker Compose**:
+  - `workers/worker.py` adds a defensive `scheduled_at <= now + 1s` check during atomic `pending → running` acquisition, leaving unexpectedly early messages unacknowledged.
+  - `docker-compose.yml` adds `scheduler` (`taskflow_scheduler`), and gives `api` a healthcheck so `api` runs `alembic upgrade head` once before `scheduler` and `worker` start.
 
-## Verification Results (Phase 3)
+## Verification Results (Phase 4)
 
-- **Pytest**: `.venv/bin/pytest -v` passed **24/24 tests in 6.23s** (8 Phase 1 + 7 Phase 2 + 9 Phase 3 concurrency/shutdown tests).
+- **Pytest**: `.venv/bin/pytest -v` passed **33/33 tests in 7.39s**.
 - **Docker Compose Experiments**:
-  - **Exp A** (1 worker, `WORKER_CONCURRENCY=1`, 6 jobs × 0.5s): `completed=6`, `elapsed_s=3.294`, `max_concurrent=1`.
-  - **Exp B** (1 worker, `WORKER_CONCURRENCY=3`, 6 jobs × 0.5s): `completed=6`, `elapsed_s=1.235`, `max_concurrent=3`.
-  - **Exp C** (3 workers, `WORKER_CONCURRENCY=3`, 18 jobs × 0.5s): `completed=18`, `elapsed_s=1.272`, `max_concurrent=9`; `XINFO CONSUMERS` showed 3 unique consumers and `XPENDING` = `0`.
-  - **Exp D** (3 workers, 3 ok + 1 `fail_task`, then scale down to 1): `completed=3`, `failed=1` (`RuntimeError: exp_d_failure`); scaled down to 1 worker and verified 2 additional jobs completed (`elapsed_s=0.649`), `XPENDING` = `0`.
+  - **Exp A**: Priority order `[1, 5, 10, 3, 8]` dispatched as `[10, 8, 5, 3, 1]`.
+  - **Exp B**: Equal-priority jobs dispatched in exact FIFO order.
+  - **Exp C**: Immediate job completed while future jobs waited until `scheduled_at` and persisted results.
+  - **Exp D**: 4 concurrent duplicate enqueues returned `duplicate`, `ready_count=1`; job completed after scheduler/worker restart.
+  - **Exp E** (3 workers × concurrency 3, 18 × 0.5s jobs):
+    - `backlog=3`: `18/18` in `1.420s` (`12.68 jobs/s`, `max_lag=3`, `max_concurrent=9`).
+    - `backlog=9`: `18/18` in `1.219s` (`14.76 jobs/s`, `max_lag=9`, `max_concurrent=9`).
+  - **Exp F**: Unavailable lag suspended dispatch (`dispatched=0`, `ready=1`) and resumed automatically (`dispatched=1`, `ready=0`) on recovery.
 
 ## Known Limitations
 
-- Interrupted jobs cancelled after shutdown grace expiry remain `running` in PostgreSQL and unacknowledged in Redis (recovery deferred to Phase 5).
-- `asyncio` concurrency applies to async I/O workloads, not CPU-bound Python parallelism.
-- PostgreSQL–Redis consistency gap on `XADD` failure and historical Phase 1 pending jobs remain un-reconciled until Phase 5.
+- Priority scheduling applies only to jobs in `ready`; no priority aging or preemption.
+- Duplicate protection applies only while queued in `ready`/`delayed`.
+- Retries, DLQ, worker crash recovery, execution timeouts, and PostgreSQL–Redis reconciliation remain deferred to Phase 5.
 
-## Phase 4 Requirements (Priority and Delayed Job Scheduling)
+## Phase 5 Requirements (Fault Tolerance and Recovery)
 
-- Leverage the existing `priority` field (1–10) for priority-aware scheduling/dispatching.
-- Add support for delayed/scheduled job execution (`scheduled_at` via Alembic migration).
-- Implement scheduler loop/mechanism to promote due delayed jobs into Redis Streams.
+- Automatic retries with exponential backoff (reusing `delayed` scheduling queue).
+- Dead-letter queue (DLQ) for exhausted jobs.
+- Abandoned pending message recovery (`XAUTOCLAIM` / `XPENDING`) and execution timeouts.
+- PostgreSQL–Redis reconciliation for jobs stuck `pending` without a queue entry.
+- API idempotency keys.

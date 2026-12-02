@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     worker_concurrency: int = Field(default=3, ge=1)
     worker_shutdown_grace_seconds: float = Field(default=10.0, gt=0)
 
+    redis_scheduler_ready_key: str = "taskflow:scheduler:ready"
+    redis_scheduler_delayed_key: str = "taskflow:scheduler:delayed"
+    redis_scheduler_sequence_key: str = "taskflow:scheduler:sequence"
+    redis_scheduler_membership_key: str = "taskflow:scheduler:membership"
+    scheduler_poll_interval_ms: int = Field(default=100, ge=1)
+    scheduler_batch_size: int = Field(default=50, ge=1)
+    scheduler_max_stream_backlog: int = Field(default=9, ge=1)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
