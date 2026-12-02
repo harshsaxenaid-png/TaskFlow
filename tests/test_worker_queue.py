@@ -210,7 +210,7 @@ async def test_failed_task_handling_without_crashing_worker(
             return None
 
         fail_data, echo_data = await poll_until(both_terminal, timeout=5.0)
-        assert "RuntimeError: boom" in fail_data["error"]
+        assert "PermanentTaskError: boom" in fail_data["error"]
         assert fail_data["result"] is None
         assert fail_data["completed_at"] is not None
         assert echo_data["result"] == {"ok": True}

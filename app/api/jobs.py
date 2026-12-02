@@ -8,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.models.job import JobStatus
 from app.schemas.job import (
+    DlqJobResponse,
+    DlqListResponse,
     JobCreate,
     JobCreateResponse,
     JobListResponse,
@@ -65,6 +67,35 @@ async def list_jobs(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get(
+    "/dlq",
+    response_model=DlqListResponse,
+    summary="List terminally failed and dead-lettered jobs",
+)
+async def list_dlq_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+) -> DlqListResponse:
+    jobs, total = await JobService.list_dlq_jobs(db, limit=limit, offset=offset)
+    items = [
+        DlqJobResponse(
+            id=job.id,
+            task_type=job.task_type,
+            status=job.status,
+            attempt_count=job.attempt_count,
+            max_attempts=job.max_attempts,
+            error=job.error,
+            last_error=job.last_error,
+            completed_at=job.completed_at,
+            dead_lettered_at=job.dead_lettered_at,
+            dlq_status="published" if job.dead_lettered_at is not None else "pending_publication",
+        )
+        for job in jobs
+    ]
+    return DlqListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
 @router.get(

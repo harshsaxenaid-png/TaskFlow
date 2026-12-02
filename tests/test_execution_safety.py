@@ -229,6 +229,8 @@ async def test_obsolete_generation_rejected_and_acknowledged(
         job_id = job.id
 
     await ensure_consumer_group(redis_client)
+    # Track replacement generation 1 so gen 0 is safely obsolete
+    await SchedulingQueue(redis_client=redis_client).enqueue(job_id, delivery_generation=1)
     # Deliver obsolete generation 0 message
     await redis_client.xadd(
         settings.redis_stream_name,

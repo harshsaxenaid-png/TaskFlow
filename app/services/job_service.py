@@ -4,6 +4,7 @@ from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.job import Job, JobStatus
 from app.schemas.job import JobCreate
 from task_queue.producer import publish_job
@@ -18,11 +19,24 @@ class JobService:
         job_in: JobCreate,
         redis_client: Redis,
     ) -> Job:
+        settings = get_settings()
+        max_attempts = (
+            job_in.max_attempts
+            if job_in.max_attempts is not None
+            else settings.default_max_attempts
+        )
+        execution_timeout_seconds = (
+            job_in.execution_timeout_seconds
+            if job_in.execution_timeout_seconds is not None
+            else settings.default_execution_timeout_seconds
+        )
         job = Job(
             task_type=job_in.task_type,
             payload=job_in.payload,
             priority=job_in.priority,
             scheduled_at=job_in.scheduled_at,
+            max_attempts=max_attempts,
+            execution_timeout_seconds=execution_timeout_seconds,
             status=JobStatus.PENDING,
         )
         db.add(job)
@@ -68,4 +82,25 @@ class JobService:
         )
         result = await db.execute(stmt)
         jobs = list(result.scalars().all())
+        return jobs, total
+
+    @staticmethod
+    async def list_dlq_jobs(
+        db: AsyncSession,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[Job], int]:
+        count_stmt = (
+            select(func.count()).select_from(Job).where(Job.status == JobStatus.FAILED)
+        )
+        total = (await db.execute(count_stmt)).scalar_one()
+
+        stmt = (
+            select(Job)
+            .where(Job.status == JobStatus.FAILED)
+            .order_by(Job.completed_at.desc().nullslast(), Job.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        jobs = list((await db.execute(stmt)).scalars().all())
         return jobs, total

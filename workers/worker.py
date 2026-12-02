@@ -1,11 +1,14 @@
 import asyncio
+import json
 import logging
 import os
+import random
 import signal
 import socket
 import time
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from redis.asyncio import Redis
@@ -15,9 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import get_settings
 from app.db.session import AsyncSessionLocal, engine
 from app.models.job import Job, JobStatus
-from scheduler.scheduling_queue import make_delivery_key
+from scheduler.scheduling_queue import SchedulingQueue, make_delivery_key
+from task_queue.dead_letter import DeadLetterQueue, DlqPublishError
 from task_queue.redis_client import create_redis_client, ensure_consumer_group
-from workers.tasks import execute_task
+from workers.retry_policy import (
+    ExecutionTimeoutError,
+    calculate_backoff_delay,
+    classify_error,
+)
+from workers.tasks import UnsupportedTaskError, execute_task
 
 settings = get_settings()
 
@@ -36,7 +45,7 @@ def default_consumer_name() -> str:
 
 
 class Worker:
-    """Concurrent asynchronous Redis Streams worker with leases and fencing."""
+    """Concurrent asynchronous Redis Streams worker with retries, timeouts, DLQ, and leases."""
 
     def __init__(
         self,
@@ -51,6 +60,11 @@ class Worker:
         dispatched_key: str | None = None,
         lease_seconds: float | None = None,
         heartbeat_seconds: float | None = None,
+        retry_base_delay: float | None = None,
+        retry_max_delay: float | None = None,
+        rng: Callable[[float, float], float] = random.uniform,
+        scheduling_queue: SchedulingQueue | None = None,
+        dlq: DeadLetterQueue | None = None,
     ) -> None:
         self.redis = redis_client
         self.session_factory = session_factory
@@ -80,14 +94,58 @@ class Worker:
         if self.heartbeat_seconds >= self.lease_seconds:
             raise ValueError("heartbeat_seconds must be shorter than lease_seconds")
 
+        self.retry_base_delay = (
+            retry_base_delay
+            if retry_base_delay is not None
+            else settings.retry_base_delay_seconds
+        )
+        self.retry_max_delay = (
+            retry_max_delay
+            if retry_max_delay is not None
+            else settings.retry_max_delay_seconds
+        )
+        self._rng = rng
+        self.scheduling_queue = scheduling_queue or SchedulingQueue(
+            redis_client=self.redis,
+            stream_name=self.stream_name,
+            group_name=self.group_name,
+            dispatched_key=self.dispatched_key,
+        )
+        self.dlq = dlq or DeadLetterQueue(redis_client=self.redis)
+
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._active_tasks: set[asyncio.Task[None]] = set()
 
     async def _ack(self, message_id: str) -> None:
         await self.redis.xack(self.stream_name, self.group_name, message_id)
 
-    async def _clear_dispatch_marker(self, job_id: uuid.UUID, generation: int) -> None:
-        await self.redis.hdel(self.dispatched_key, make_delivery_key(job_id, generation))
+    async def _clear_dispatch_marker(
+        self,
+        job_id: uuid.UUID,
+        generation: int,
+        expected_message_id: str | None = None,
+    ) -> None:
+        key = make_delivery_key(job_id, generation)
+        if expected_message_id is None:
+            await self.redis.hdel(self.dispatched_key, key)
+            return
+        marker_raw = await self.redis.hget(self.dispatched_key, key)
+        if not marker_raw:
+            return
+        try:
+            marker = json.loads(marker_raw)
+            if marker.get("stream_id") == expected_message_id:
+                await self.redis.hdel(self.dispatched_key, key)
+        except Exception:
+            logger.warning("consumer=%s malformed dispatch marker for %s", self.consumer_name, key)
+
+    async def _is_generation_tracked(self, job_id: uuid.UUID, generation: int) -> bool:
+        key = make_delivery_key(job_id, generation)
+        in_membership = await self.redis.hexists(self.scheduling_queue.membership_key, key)
+        if in_membership:
+            return True
+        in_dispatched = await self.redis.hexists(self.dispatched_key, key)
+        return bool(in_dispatched)
 
     async def _run_message_with_semaphore(self, message_id: str, fields: dict[str, Any]) -> None:
         async with self._semaphore:
@@ -175,8 +233,70 @@ class Worker:
                 exec_task.cancel()
                 return
 
+    async def _publish_dlq_and_mark(
+        self,
+        job_id: uuid.UUID,
+        delivery_generation: int,
+        task_type: str,
+        final_error: str,
+        attempt_count: int,
+        failed_at: datetime,
+        failure_category: str,
+    ) -> bool:
+        """Publish terminal failure to DLQ idempotently and record dead_lettered_at."""
+        try:
+            await self.dlq.publish(
+                job_id=job_id,
+                delivery_generation=delivery_generation,
+                task_type=task_type,
+                final_error=final_error,
+                attempt_count=attempt_count,
+                failed_at=failed_at.isoformat(),
+                failure_category=failure_category,
+            )
+        except DlqPublishError:
+            return False
+
+        try:
+            async with self.session_factory() as session:
+                db_now = func.clock_timestamp()
+                stmt = (
+                    update(Job)
+                    .where(
+                        Job.id == job_id,
+                        Job.status == JobStatus.FAILED,
+                        Job.dead_lettered_at.is_(None),
+                    )
+                    .values(dead_lettered_at=db_now, updated_at=db_now)
+                )
+                await session.execute(stmt)
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "consumer=%s job_id=%s failed to record dead_lettered_at after DLQ publish",
+                self.consumer_name,
+                job_id,
+            )
+            return False
+        return True
+
+    async def _execute_with_timeout(
+        self,
+        task_type: str,
+        payload: dict[str, Any],
+        attempt_count: int,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                return await execute_task(task_type, payload, attempt_count=attempt_count)
+        except TimeoutError as exc:
+            raise ExecutionTimeoutError(
+                f"Task exceeded execution timeout of {timeout_seconds}s"
+            ) from exc
+
     async def process_message(self, message_id: str, fields: dict[str, Any]) -> None:
-        """Process a single Redis Stream message with leases, heartbeats, and fencing."""
+        """Process a single Redis Stream message with retries, timeouts, DLQ, and fencing."""
         raw_job_id = fields.get("job_id")
         if not raw_job_id:
             logger.warning(
@@ -246,6 +366,11 @@ class Worker:
                     Job.payload,
                     Job.fencing_token,
                     Job.delivery_generation,
+                    Job.attempt_count,
+                    Job.max_attempts,
+                    Job.execution_timeout_seconds,
+                    Job.priority,
+                    Job.scheduled_at,
                 )
             )
             row = (await session.execute(acquire_stmt)).first()
@@ -257,6 +382,11 @@ class Worker:
                         select(
                             Job.status,
                             Job.delivery_generation,
+                            Job.task_type,
+                            Job.error,
+                            Job.last_error,
+                            Job.completed_at,
+                            Job.dead_lettered_at,
                             Job.scheduled_at,
                             Job.next_attempt_at,
                             Job.attempt_count,
@@ -275,32 +405,76 @@ class Worker:
                         message_id,
                     )
                     await self._ack(message_id)
-                    await self._clear_dispatch_marker(job_id, message_gen)
+                    await self._clear_dispatch_marker(job_id, message_gen, message_id)
                     return
 
-                if existing.status in (JobStatus.COMPLETED, JobStatus.FAILED):
+                if existing.status == JobStatus.COMPLETED:
                     logger.info(
-                        "consumer=%s job_id=%s already terminal status=%s; acknowledging message=%s",
+                        "consumer=%s job_id=%s already completed; acknowledging message=%s",
                         self.consumer_name,
                         job_id,
-                        existing.status.value,
                         message_id,
                     )
                     await self._ack(message_id)
-                    await self._clear_dispatch_marker(job_id, message_gen)
+                    await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                    return
+
+                if existing.status == JobStatus.FAILED:
+                    if existing.dead_lettered_at is not None:
+                        await self._ack(message_id)
+                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                        return
+
+                    if existing.attempt_count == 0 and existing.last_error is None:
+                        logger.info(
+                            "consumer=%s job_id=%s historical failed job without DLQ; acknowledging message=%s",
+                            self.consumer_name,
+                            job_id,
+                            message_id,
+                        )
+                        await self._ack(message_id)
+                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                        return
+
+                    # Phase 5B failed job missing DLQ confirmation: complete idempotent DLQ publish.
+                    dlq_ok = await self._publish_dlq_and_mark(
+                        job_id=job_id,
+                        delivery_generation=existing.delivery_generation,
+                        task_type=existing.task_type,
+                        final_error=existing.error or existing.last_error or "Unknown failure",
+                        attempt_count=existing.attempt_count,
+                        failed_at=existing.completed_at or existing.db_now,
+                        failure_category="terminal",
+                    )
+                    if dlq_ok:
+                        await self._ack(message_id)
+                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
                     return
 
                 if message_gen < existing.delivery_generation:
-                    logger.info(
-                        "consumer=%s job_id=%s obsolete generation=%d (current=%d); acknowledging message=%s",
-                        self.consumer_name,
-                        job_id,
-                        message_gen,
-                        existing.delivery_generation,
-                        message_id,
-                    )
-                    await self._ack(message_id)
-                    await self._clear_dispatch_marker(job_id, message_gen)
+                    if existing.status == JobStatus.RUNNING or await self._is_generation_tracked(
+                        job_id, existing.delivery_generation
+                    ):
+                        logger.info(
+                            "consumer=%s job_id=%s obsolete generation=%d (current=%d); acknowledging message=%s",
+                            self.consumer_name,
+                            job_id,
+                            message_gen,
+                            existing.delivery_generation,
+                            message_id,
+                        )
+                        await self._ack(message_id)
+                        await self._clear_dispatch_marker(job_id, message_gen, message_id)
+                    else:
+                        logger.warning(
+                            "consumer=%s job_id=%s obsolete generation=%d but replacement gen=%d untracked; "
+                            "leaving message=%s unacknowledged for reconciliation",
+                            self.consumer_name,
+                            job_id,
+                            message_gen,
+                            existing.delivery_generation,
+                            message_id,
+                        )
                     return
 
                 if message_gen > existing.delivery_generation:
@@ -365,20 +539,34 @@ class Worker:
             payload = dict(row.payload or {})
             fencing_token = row.fencing_token
             delivery_generation = row.delivery_generation
+            attempt_count = row.attempt_count
+            max_attempts = row.max_attempts
+            timeout_seconds = float(row.execution_timeout_seconds)
+            priority = row.priority
+            scheduled_at = row.scheduled_at
 
         start_ts = time.monotonic()
         logger.info(
-            "consumer=%s job_id=%s gen=%d fencing_token=%d event=started task_type=%s",
+            "consumer=%s job_id=%s gen=%d attempt=%d/%d fencing_token=%d event=started task_type=%s",
             self.consumer_name,
             job_id,
             delivery_generation,
+            attempt_count,
+            max_attempts,
             fencing_token,
             task_type,
         )
 
         # Execute task outside any open DB transaction while renewing lease via heartbeat.
         ownership_lost = asyncio.Event()
-        exec_task = asyncio.create_task(execute_task(task_type, payload))
+        exec_task = asyncio.create_task(
+            self._execute_with_timeout(
+                task_type=task_type,
+                payload=payload,
+                attempt_count=attempt_count,
+                timeout_seconds=timeout_seconds,
+            )
+        )
         heartbeat_task = asyncio.create_task(
             self._heartbeat_loop(
                 job_id=job_id,
@@ -390,10 +578,9 @@ class Worker:
         )
 
         final_result: dict[str, Any] | None = None
-        final_error: str | None = None
+        caught_exc: Exception | None = None
         try:
             final_result = await exec_task
-            final_status = JobStatus.COMPLETED
         except asyncio.CancelledError:
             if ownership_lost.is_set():
                 logger.warning(
@@ -415,15 +602,7 @@ class Worker:
             )
             raise
         except Exception as exc:
-            logger.exception(
-                "consumer=%s job_id=%s fencing_token=%d event=execution_error error=%s",
-                self.consumer_name,
-                job_id,
-                fencing_token,
-                exc,
-            )
-            final_status = JobStatus.FAILED
-            final_error = f"{type(exc).__name__}: {exc}"
+            caught_exc = exc
         finally:
             if not heartbeat_task.done():
                 heartbeat_task.cancel()
@@ -442,11 +621,187 @@ class Worker:
 
         duration_ms = (time.monotonic() - start_ts) * 1000
 
-        # Short-lived session 2: fenced conditional finalization using PostgreSQL time.
+        # Success path
+        if caught_exc is None:
+            try:
+                async with self.session_factory() as session:
+                    db_now = func.clock_timestamp()
+                    finalize_stmt = (
+                        update(Job)
+                        .where(
+                            Job.id == job_id,
+                            Job.status == JobStatus.RUNNING,
+                            Job.delivery_generation == delivery_generation,
+                            Job.lease_owner == self.consumer_name,
+                            Job.fencing_token == fencing_token,
+                            Job.lease_expires_at.is_not(None),
+                            Job.lease_expires_at > db_now,
+                        )
+                        .values(
+                            status=JobStatus.COMPLETED,
+                            result=final_result,
+                            error=None,
+                            completed_at=db_now,
+                            updated_at=db_now,
+                            lease_owner=None,
+                            lease_expires_at=None,
+                        )
+                        .returning(Job.id)
+                    )
+                    updated = (await session.execute(finalize_stmt)).first()
+                    await session.commit()
+                    if updated is None:
+                        logger.warning(
+                            "consumer=%s job_id=%s fencing_token=%d fenced out on completion; "
+                            "leaving message=%s unacknowledged",
+                            self.consumer_name,
+                            job_id,
+                            fencing_token,
+                            message_id,
+                        )
+                        return
+            except Exception:
+                logger.exception(
+                    "consumer=%s job_id=%s failed to persist completion; leaving message=%s unacknowledged",
+                    self.consumer_name,
+                    job_id,
+                    message_id,
+                )
+                return
+
+            await self._ack(message_id)
+            await self._clear_dispatch_marker(job_id, delivery_generation, message_id)
+            logger.info(
+                "consumer=%s job_id=%s gen=%d fencing_token=%d event=completed duration_ms=%.2f message=%s acknowledged",
+                self.consumer_name,
+                job_id,
+                delivery_generation,
+                fencing_token,
+                duration_ms,
+                message_id,
+            )
+            return
+
+        # Failure path: classify retryable vs terminal
+        is_retryable, failure_category = classify_error(
+            caught_exc,
+            unsupported_types=(UnsupportedTaskError,),
+        )
+        formatted_error = f"{type(caught_exc).__name__}: {caught_exc}"
+
+        if is_retryable and attempt_count < max_attempts:
+            delay_seconds = calculate_backoff_delay(
+                attempt_number=attempt_count,
+                base_delay=self.retry_base_delay,
+                max_delay=self.retry_max_delay,
+                rng=self._rng,
+            )
+            r_sec, r_usec = await self.redis.time()
+            redis_now_retry = datetime.fromtimestamp(
+                r_sec + r_usec / 1_000_000, tz=timezone.utc
+            )
+            next_attempt_at = redis_now_retry + timedelta(seconds=delay_seconds)
+            new_generation = delivery_generation + 1
+
+            try:
+                async with self.session_factory() as session:
+                    db_now = func.clock_timestamp()
+                    retry_stmt = (
+                        update(Job)
+                        .where(
+                            Job.id == job_id,
+                            Job.status == JobStatus.RUNNING,
+                            Job.delivery_generation == delivery_generation,
+                            Job.lease_owner == self.consumer_name,
+                            Job.fencing_token == fencing_token,
+                            Job.lease_expires_at.is_not(None),
+                            Job.lease_expires_at > db_now,
+                        )
+                        .values(
+                            status=JobStatus.PENDING,
+                            last_error=formatted_error,
+                            next_attempt_at=next_attempt_at,
+                            delivery_generation=new_generation,
+                            lease_owner=None,
+                            lease_expires_at=None,
+                            updated_at=db_now,
+                        )
+                        .returning(Job.id)
+                    )
+                    updated = (await session.execute(retry_stmt)).first()
+                    await session.commit()
+                    if updated is None:
+                        logger.warning(
+                            "consumer=%s job_id=%s fencing_token=%d fenced out during retry transition; "
+                            "leaving message=%s unacknowledged",
+                            self.consumer_name,
+                            job_id,
+                            fencing_token,
+                            message_id,
+                        )
+                        return
+            except Exception:
+                logger.exception(
+                    "consumer=%s job_id=%s failed to persist retry transition; leaving message=%s unacknowledged",
+                    self.consumer_name,
+                    job_id,
+                    message_id,
+                )
+                return
+
+            effective_sched = next_attempt_at
+            if scheduled_at is not None and scheduled_at > effective_sched:
+                effective_sched = scheduled_at
+
+            try:
+                await self.scheduling_queue.enqueue(
+                    job_id=job_id,
+                    priority=priority,
+                    scheduled_at=effective_sched,
+                    delivery_generation=new_generation,
+                )
+            except Exception:
+                logger.exception(
+                    "consumer=%s job_id=%s new_gen=%d retry persisted in DB but Redis enqueue failed; "
+                    "leaving old message=%s unacknowledged for reconciliation",
+                    self.consumer_name,
+                    job_id,
+                    new_generation,
+                    message_id,
+                )
+                return
+
+            await self._ack(message_id)
+            await self._clear_dispatch_marker(job_id, delivery_generation, message_id)
+            logger.warning(
+                "consumer=%s job_id=%s attempt=%d/%d category=%s scheduled_retry_gen=%d delay_s=%.2f message=%s acknowledged",
+                self.consumer_name,
+                job_id,
+                attempt_count,
+                max_attempts,
+                failure_category,
+                new_generation,
+                delay_seconds,
+                message_id,
+            )
+            return
+
+        # Terminal failure path -> fenced DB failure update -> idempotent DLQ -> ack
+        logger.error(
+            "consumer=%s job_id=%s attempt=%d/%d category=%s event=terminal_failure error=%s",
+            self.consumer_name,
+            job_id,
+            attempt_count,
+            max_attempts,
+            failure_category,
+            formatted_error,
+        )
+
+        failed_at_dt: datetime | None = None
         try:
             async with self.session_factory() as session:
                 db_now = func.clock_timestamp()
-                finalize_stmt = (
+                fail_stmt = (
                     update(Job)
                     .where(
                         Job.id == job_id,
@@ -458,23 +813,22 @@ class Worker:
                         Job.lease_expires_at > db_now,
                     )
                     .values(
-                        status=final_status,
-                        result=final_result,
-                        error=final_error,
-                        last_error=final_error if final_status == JobStatus.FAILED else Job.last_error,
+                        status=JobStatus.FAILED,
+                        result=None,
+                        error=formatted_error,
+                        last_error=formatted_error,
                         completed_at=db_now,
                         updated_at=db_now,
                         lease_owner=None,
                         lease_expires_at=None,
                     )
-                    .returning(Job.id)
+                    .returning(Job.completed_at)
                 )
-                updated = (await session.execute(finalize_stmt)).first()
+                row_fail = (await session.execute(fail_stmt)).first()
                 await session.commit()
-
-                if updated is None:
+                if row_fail is None:
                     logger.warning(
-                        "consumer=%s job_id=%s fencing_token=%d fenced out during finalization; "
+                        "consumer=%s job_id=%s fencing_token=%d fenced out during terminal failure; "
                         "leaving message=%s unacknowledged",
                         self.consumer_name,
                         job_id,
@@ -482,9 +836,28 @@ class Worker:
                         message_id,
                     )
                     return
+                failed_at_dt = row_fail.completed_at
         except Exception:
             logger.exception(
-                "consumer=%s job_id=%s failed to persist final status; leaving message=%s unacknowledged",
+                "consumer=%s job_id=%s failed to persist terminal failure; leaving message=%s unacknowledged",
+                self.consumer_name,
+                job_id,
+                message_id,
+            )
+            return
+
+        dlq_ok = await self._publish_dlq_and_mark(
+            job_id=job_id,
+            delivery_generation=delivery_generation,
+            task_type=task_type,
+            final_error=formatted_error,
+            attempt_count=attempt_count,
+            failed_at=failed_at_dt or datetime.now(timezone.utc),
+            failure_category=failure_category,
+        )
+        if not dlq_ok:
+            logger.error(
+                "consumer=%s job_id=%s DLQ confirmation incomplete; leaving message=%s unacknowledged",
                 self.consumer_name,
                 job_id,
                 message_id,
@@ -492,14 +865,13 @@ class Worker:
             return
 
         await self._ack(message_id)
-        await self._clear_dispatch_marker(job_id, delivery_generation)
+        await self._clear_dispatch_marker(job_id, delivery_generation, message_id)
         logger.info(
-            "consumer=%s job_id=%s gen=%d fencing_token=%d event=%s duration_ms=%.2f message=%s acknowledged",
+            "consumer=%s job_id=%s gen=%d fencing_token=%d event=failed_and_dead_lettered duration_ms=%.2f message=%s acknowledged",
             self.consumer_name,
             job_id,
             delivery_generation,
             fencing_token,
-            final_status.value,
             duration_ms,
             message_id,
         )

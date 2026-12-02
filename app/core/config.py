@@ -34,9 +34,16 @@ class Settings(BaseSettings):
     redis_scheduler_sequence_key: str = "taskflow:scheduler:sequence"
     redis_scheduler_membership_key: str = "taskflow:scheduler:membership"
     redis_scheduler_dispatched_key: str = "taskflow:scheduler:dispatched"
+    redis_dlq_stream_name: str = "taskflow:jobs:dlq"
+    redis_dlq_published_key: str = "taskflow:jobs:dlq:published"
     scheduler_poll_interval_ms: int = Field(default=100, ge=1)
     scheduler_batch_size: int = Field(default=50, ge=1)
     scheduler_max_stream_backlog: int = Field(default=9, ge=1)
+
+    retry_base_delay_seconds: float = Field(default=2.0, gt=0)
+    retry_max_delay_seconds: float = Field(default=60.0, gt=0)
+    default_max_attempts: int = Field(default=3, ge=1, le=20)
+    default_execution_timeout_seconds: float = Field(default=30.0, gt=0, le=3600)
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -45,10 +52,14 @@ class Settings(BaseSettings):
     )
 
     @model_validator(mode="after")
-    def validate_lease_and_heartbeat(self) -> "Settings":
+    def validate_timing_constraints(self) -> "Settings":
         if self.worker_heartbeat_seconds * 2 > self.worker_lease_seconds:
             raise ValueError(
                 "worker_heartbeat_seconds must be at most half of worker_lease_seconds"
+            )
+        if self.retry_max_delay_seconds < self.retry_base_delay_seconds:
+            raise ValueError(
+                "retry_max_delay_seconds must be >= retry_base_delay_seconds"
             )
         return self
 

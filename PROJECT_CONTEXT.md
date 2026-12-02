@@ -10,7 +10,7 @@ Build **TaskFlow**, a distributed task processing engine with advanced API rate 
 2. **Redis Task Queue and Worker Engine** *(Completed)*
 3. **Concurrency and Distributed Workers** *(Completed)*
 4. **Priority and Delayed Job Scheduling** *(Completed)*
-5. Fault Tolerance and Recovery *(5A Completed; 5B–5D Pending)*
+5. Fault Tolerance and Recovery *(5A–5B Completed; 5C–5D Pending)*
 6. Advanced Distributed API Rate Limiting
 7. Monitoring Dashboard
 8. Final Testing and Deployment
@@ -31,7 +31,8 @@ TaskFlow/
 ├── task_queue/
 │   ├── __init__.py
 │   ├── redis_client.py
-│   └── producer.py
+│   ├── producer.py
+│   └── dead_letter.py
 ├── scheduler/
 │   ├── __init__.py
 │   ├── scheduler.py
@@ -39,7 +40,8 @@ TaskFlow/
 ├── workers/
 │   ├── __init__.py
 │   ├── worker.py
-│   └── tasks.py
+│   ├── tasks.py
+│   └── retry_policy.py
 ├── migrations/
 │   ├── env.py
 │   ├── script.py.mako
@@ -54,7 +56,9 @@ TaskFlow/
 │   ├── test_worker_queue.py
 │   ├── test_worker_concurrency.py
 │   ├── test_scheduler.py
-│   └── test_execution_safety.py
+│   ├── test_execution_safety.py
+│   ├── test_retry_policy.py
+│   └── test_fault_tolerance.py
 ├── alembic.ini
 ├── Dockerfile
 ├── docker-compose.yml
@@ -122,8 +126,23 @@ TaskFlow/
   - `.venv/bin/pytest -q`: **42/42 tests passed in 10.92s** (35 Phase 1–4 + 7 Phase 5A tests).
   - Docker smoke test: `api`, `scheduler`, `worker` rebuilt; migration `0003` applied; `/health` healthy; job `efc1ef64-82fe-4f26-b5a7-0f883291c4eb` completed.
 
+## Phase 5B Implementation Details (Retries, Timeouts, and DLQ)
+
+- **Retry Policy** (`workers/retry_policy.py`):
+  - Capped exponential backoff with Full Jitter: `random.uniform(0, min(cap, base * 2**(min(n-1, 60))))` (`RETRY_BASE_DELAY_SECONDS=2`, `RETRY_MAX_DELAY_SECONDS=60`, `DEFAULT_MAX_ATTEMPTS=3`, `DEFAULT_EXECUTION_TIMEOUT_SECONDS=30`).
+  - Explicit classification: `TransientTaskError` / `ExecutionTimeoutError` (retryable) vs `PermanentTaskError` / `InvalidPayloadError` / `UnsupportedTaskError` (non-retryable).
+- **Cooperative Execution Timeouts** (`workers/worker.py`, `workers/tasks.py`):
+  - `asyncio.timeout(execution_timeout_seconds)` wraps only task execution (outside heartbeat and DB operations), preserving lease renewal and distinguishing timeout from shutdown and ownership-loss cancellation.
+  - Added `flaky_task` and `slow_task` handlers; `fail_task` raises `PermanentTaskError`.
+- **Generation-Aware Retry & DLQ** (`task_queue/dead_letter.py`, `app/api/jobs.py`, `app/schemas/job.py`):
+  - On retryable failure with attempts remaining, fenced DB update sets `status=pending`, `last_error`, `next_attempt_at` (via Redis server time), increments `delivery_generation`, clears lease, commits, enqueues new generation at `max(scheduled_at, next_attempt_at)`, and acknowledges old message only after replacement scheduling succeeds.
+  - On terminal failure, fenced DB update sets `status=failed`, publishes idempotently via Lua (`PUBLISH_DLQ_LUA`) to `taskflow:jobs:dlq` tracked by `taskflow:jobs:dlq:published` (`<job_id>:<delivery_generation>`), sets `dead_lettered_at`, and acknowledges only after confirmation.
+  - Added `max_attempts` and `execution_timeout_seconds` to `JobCreate`, exposed retry/DLQ fields in `JobResponse`/`JobStatusResponse`, and added `GET /api/v1/jobs/dlq`.
+- **Verification (5B)**:
+  - `.venv/bin/pytest -q`: **64/64 tests passed in 12.72s**.
+  - Docker verification: `flaky_task` recovered (`attempts=2`), `fail_task` terminal + DLQ (`attempts=1`, `dlq_at=True`), `slow_task` timed out + retried (`attempts=2`, `dlq_at=True`), `GET /api/v1/jobs/dlq` returned `total=4`.
+
 ## Remaining Phase 5 Stages
 
-- **5B**: Retries with exponential backoff, execution timeouts, and Dead Letter Queue.
 - **5C**: Crash recovery (`XAUTOCLAIM` / expired leases) and PostgreSQL–Redis reconciliation.
 - **5D**: API idempotency keys, full integration tests, and comprehensive README update.
